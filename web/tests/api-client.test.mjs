@@ -7,6 +7,7 @@ import { createServer as createHttpServer } from 'node:http';
 let server;
 let client;
 let userApi;
+let postLogin;
 let storage;
 let location;
 
@@ -22,6 +23,7 @@ before(async () => {
   });
   client = await server.ssrLoadModule('/src/api/client.ts');
   userApi = await server.ssrLoadModule('/src/api/user.ts');
+  postLogin = await server.ssrLoadModule('/src/utils/postLogin.ts');
 });
 
 after(async () => {
@@ -42,11 +44,16 @@ beforeEach((t) => {
     ['proxima_admin_token', 'admin-token'],
     ['proxima_user_token', 'user-token'],
   ]);
-  location = { href: '/current-page' };
+  location = { href: '/current-page', pathname: '/current-page', search: '' };
   stubGlobal(t, 'localStorage', {
     getItem: (key) => storage.get(key) ?? null,
     setItem: (key, value) => storage.set(key, value),
     removeItem: (key) => storage.delete(key),
+  });
+  stubGlobal(t, 'sessionStorage', {
+    getItem: (key) => storage.get(`session:${key}`) ?? null,
+    setItem: (key, value) => storage.set(`session:${key}`, value),
+    removeItem: (key) => storage.delete(`session:${key}`),
   });
   stubGlobal(t, 'window', { location });
   client.setClientTokenType('user');
@@ -109,7 +116,7 @@ for (const expiredType of ['user', 'admin']) {
     await rejection;
     assert.equal(storage.has(`proxima_${expiredType}_token`), false);
     assert.equal(storage.get(`proxima_${otherType}_token`), `${otherType}-token`);
-    assert.equal(location.href, expiredType === 'admin' ? '/admin/login' : '/login');
+    assert.equal(location.href, expiredType === 'admin' ? '/admin/login' : '/login?continue=%2Fcurrent-page');
 
     requests[1].resolve(new Response(null, { status: 204 }));
     assert.equal(await otherRequest, undefined);
@@ -132,3 +139,36 @@ for (const loginPath of ['/api/v1/auth/login', '/api/v1/auth/passkey/login/finis
     assert.equal(location.href, '/current-page');
   });
 }
+
+test('promo login target preserves an encoded campaign code', () => {
+  const search = '?promo=' + encodeURIComponent('VIP & SAVE/20');
+  assert.equal(postLogin.consumePostLogin('/portal/dashboard', search), '/portal/dashboard?promo=VIP+%26+SAVE%2F20');
+});
+
+test('an explicit OAuth continuation takes precedence over a promo', () => {
+  const search = '?continue=%2Foauth%2Fauthorize%3Fclient_id%3Dabc&promo=VIP';
+  assert.equal(postLogin.consumePostLogin('/portal/dashboard', search), '/oauth/authorize?client_id=abc');
+});
+
+test('the session fallback retains the promo across registration navigation', () => {
+  postLogin.rememberPostLogin(postLogin.continueTarget('?promo=VIP'));
+  assert.equal(postLogin.consumePostLogin('/portal/dashboard', ''), '/portal/dashboard?promo=VIP');
+  assert.equal(storage.has('session:proxima_post_login'), false);
+});
+
+test('an unsafe continuation cannot redirect off-site and falls back to the promo', () => {
+  assert.equal(postLogin.continueTarget('?continue=%2F%2Fevil.example&promo=VIP'), '/portal/dashboard?promo=VIP');
+});
+
+test('a saved promotion survives a fresh sign-in without URL or session state', (t) => {
+  t.mock.method(Date, 'now', () => 1_800_000_000_000);
+  storage.set('proxima_pending_promo', JSON.stringify({ code: 'WELCOME', savedAt: Date.now() }));
+  assert.equal(postLogin.consumePostLogin('/portal/dashboard', ''), '/portal/dashboard?promo=WELCOME');
+});
+
+test('an expired saved promotion does not reopen checkout', (t) => {
+  t.mock.method(Date, 'now', () => 1_800_000_000_000);
+  storage.set('proxima_pending_promo', JSON.stringify({ code: 'EXPIRED', savedAt: Date.now() - 31 * 86400_000 }));
+  assert.equal(postLogin.consumePostLogin('/portal/dashboard', ''), '/portal/dashboard');
+  assert.equal(storage.has('proxima_pending_promo'), false);
+});

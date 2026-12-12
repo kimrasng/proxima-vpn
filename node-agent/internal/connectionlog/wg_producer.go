@@ -72,12 +72,12 @@ type wgProducerSession struct {
 func (s *wgProducerSession) run(ctx context.Context) {
 	defer close(s.done)
 	defer s.cancel()
-	stop := context.AfterFunc(ctx, func() { s.conn.Close() })
+	stop := context.AfterFunc(ctx, func() { _ = s.conn.Close() })
 	defer stop()
-	defer s.conn.Close()
+	defer func() { _ = s.conn.Close() }()
 	readerDone := make(chan struct{})
 	go func() { defer close(readerDone); defer s.cancel(); s.read(ctx) }()
-	defer func() { s.cancel(); s.conn.Close(); <-readerDone }()
+	defer func() { s.cancel(); _ = s.conn.Close(); <-readerDone }()
 	if err := s.control(s.owner.Hello()); err != nil {
 		return
 	}

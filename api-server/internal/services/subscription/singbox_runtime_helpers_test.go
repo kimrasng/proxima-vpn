@@ -5,13 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -52,12 +52,12 @@ func historyLiveStart(t *testing.T, dir, name string, env []string, args ...stri
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	writer.Close()
+	_ = writer.Close()
 	readDone := make(chan struct{})
 	go func() {
 		defer close(readDone)
-		defer reader.Close()
-		defer logFile.Close()
+		defer func() { _ = reader.Close() }()
+		defer func() { _ = logFile.Close() }()
 		scanner := bufio.NewScanner(io.TeeReader(reader, logFile))
 		for scanner.Scan() {
 			p.mu.Lock()
@@ -69,11 +69,11 @@ func historyLiveStart(t *testing.T, dir, name string, env []string, args ...stri
 	}()
 	go func() { err := cmd.Wait(); <-readDone; p.done <- err }()
 	t.Cleanup(func() {
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		select {
 		case <-p.done:
 		case <-time.After(10 * time.Second):
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			<-p.done
 		}
 		t.Logf("CLEANUP %s pid=%d stopped", name, cmd.Process.Pid)
@@ -134,7 +134,7 @@ func historyLiveJSON(t *testing.T, base, method, path, token, key string, payloa
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +157,9 @@ func historyLivePort(t *testing.T) int {
 		t.Fatal(err)
 	}
 	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
 	return port
 }
 
@@ -178,8 +180,12 @@ func historyLiveSOCKS(t *testing.T, proxy, target string) net.Conn {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn.SetDeadline(time.Now().Add(10 * time.Second))
-	conn.Write([]byte{5, 1, 0})
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
 	reply := make([]byte, 2)
 	if _, err := io.ReadFull(conn, reply); err != nil || !bytes.Equal(reply, []byte{5, 0}) {
 		t.Fatalf("SOCKS greeting: %v %v", reply, err)
@@ -188,15 +194,21 @@ func historyLiveSOCKS(t *testing.T, proxy, target string) net.Conn {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var port int
-	fmt.Sscan(portText, &port)
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
 	request := append([]byte{5, 1, 0, 1}, net.ParseIP(host).To4()...)
 	request = append(request, byte(port>>8), byte(port))
-	conn.Write(request)
+	if _, err := conn.Write(request); err != nil {
+		t.Fatal(err)
+	}
 	response := make([]byte, 10)
 	if _, err := io.ReadFull(conn, response); err != nil || response[1] != 0 {
 		t.Fatalf("SOCKS connect: %v %v", response, err)
 	}
-	conn.SetDeadline(time.Time{})
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
 	return conn
 }

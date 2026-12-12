@@ -601,15 +601,15 @@ func StageHistoryRuntime(ctx context.Context, manifestPath, name, destination, t
 		staged := false
 		defer func() {
 			if !staged {
-				os.Remove(path)
+				_ = os.Remove(path)
 			}
 		}()
 		if _, err := f.Write(binary); err != nil {
-			f.Close()
+			_ = f.Close()
 			return "", err
 		}
 		if err := f.Sync(); err != nil {
-			f.Close()
+			_ = f.Close()
 			return "", err
 		}
 		if err := f.Close(); err != nil {

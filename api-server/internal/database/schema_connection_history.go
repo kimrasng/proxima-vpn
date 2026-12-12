@@ -148,7 +148,7 @@ func MigrateConnectionHistory(ctx context.Context, pool *pgxpool.Pool) error {
 	if err != nil {
 		return fmt.Errorf("begin history migration: %w", err)
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext(current_database()),hashtext('proxima-vpn-database-migrate'))`); err != nil {
 		return fmt.Errorf("lock history migration: %w", err)
 	}

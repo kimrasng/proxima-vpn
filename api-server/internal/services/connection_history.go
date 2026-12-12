@@ -99,7 +99,7 @@ func (s *ConnectionHistoryService) Config(ctx context.Context, node string) (Con
 	if err != nil {
 		return ConnectionHistoryConfig{}, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	if err = ensureHistoryControl(ctx, tx, node); err != nil {
 		return ConnectionHistoryConfig{}, err
 	}
@@ -128,7 +128,7 @@ func (s *ConnectionHistoryService) IssueBinding(ctx context.Context, node string
 	if err != nil {
 		return b, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	if err = ensureHistoryControl(ctx, tx, node); err != nil {
 		return b, err
 	}
@@ -196,7 +196,7 @@ func (s *ConnectionHistoryService) RevokeBinding(ctx context.Context, node strin
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	cfg, err := readHistoryConfig(ctx, tx, node)
 	if err != nil {
 		return err

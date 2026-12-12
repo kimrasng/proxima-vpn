@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
+	"net"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/proximavpn/proxima-vpn/api-server/internal/services"
+	"github.com/proximavpn/proxima-vpn/api-server/internal/services/ruleset"
 	"github.com/proximavpn/proxima-vpn/api-server/internal/services/subscription"
 	"github.com/proximavpn/proxima-vpn/pkg/crypto"
 	"github.com/proximavpn/proxima-vpn/pkg/speedtier"
@@ -25,13 +29,15 @@ import (
 type SubscriptionHandler struct {
 	db             *pgxpool.Pool
 	updateInterval int
+	resolveMobile  func(context.Context, subscription.RoutingProfile) (subscription.RoutingProfile, map[string][]string, error)
+	resolveAndroid func(context.Context, subscription.RoutingProfile) (subscription.RoutingProfile, map[string][]string, error)
 }
 
 func NewSubscriptionHandler(db *pgxpool.Pool, updateInterval int) *SubscriptionHandler {
 	if updateInterval <= 0 {
 		updateInterval = 3600
 	}
-	return &SubscriptionHandler{db: db, updateInterval: updateInterval}
+	return &SubscriptionHandler{db: db, updateInterval: updateInterval, resolveMobile: ruleset.ResolveMobileProviders, resolveAndroid: ruleset.ResolveAndroidProviders}
 }
 
 type subscriptionUser struct {
@@ -53,6 +59,7 @@ type subscriptionNode struct {
 	IP                    string
 	Port                  int
 	PublicPort            *int
+	TierPort              *int
 	Status                string
 	RealityPublicKey      string
 	RealityShortID        string
@@ -78,6 +85,9 @@ type subscriptionNode struct {
 	AppliedInbounds       map[string]string
 	WireGuardInbound      auxiliaryInbound
 	Hysteria2Inbound      auxiliaryInbound
+	// Tags are the exit's; a relayed chain still leaves the internet from its
+	// exit, which is what routing groups care about.
+	Tags []string
 
 	// Chain fields. EntryHost/EntryPort are empty on a direct chain, which is
 	// reached at the exit's own address; on a relayed chain they are the address
@@ -176,7 +186,7 @@ func (h *SubscriptionHandler) getSubscriptionForDevice(c *fiber.Ctx, deviceID, f
 
 func (h *SubscriptionHandler) subscriptionNodes(ctx context.Context, planID, language string) ([]subscriptionNode, error) {
 	rows, err := h.db.Query(ctx,
-		`SELECT n.id, c.id, COALESCE(NULLIF(nl.name, ''), NULLIF(c.name, ''), n.name), host(n.ip), n.port, n.public_port, n.status,
+		`SELECT n.id, c.id, COALESCE(NULLIF(nl.name, ''), CASE WHEN c.entry_node_id IS NULL AND c.relay_pool_id IS NULL THEN n.name END, NULLIF(c.name, ''), n.name), host(n.ip), n.port, n.public_port, n.tier_port, n.status,
 		        n.reality_public_key, n.reality_short_id,
 		        n.tls_cert_file, n.tls_key_file, n.tls_domain,
 		        vmessib.port, trojanib.port, ssib.port, ssib.settings->>'password',
@@ -189,7 +199,7 @@ func (h *SubscriptionHandler) subscriptionNodes(ctx context.Context, planID, lan
 		        COALESCE(n.last_seen >= NOW() - INTERVAL '40 seconds', false),
                COALESCE(n.shaping_ok,false) AND n.shaping_mode = 'device_global_v1',
 		        n.applied_inbounds, COALESCE(wgib.id::text, ''), wgib.settings,
-		        COALESCE(hy2ib.id::text, ''), hy2ib.settings
+		        COALESCE(hy2ib.id::text, ''), hy2ib.settings, n.tags
 		 FROM node_chains c
 		 JOIN node_group_chains ngc ON ngc.chain_id = c.id
 		 JOIN node_groups ng ON ngc.node_group_id = ng.id
@@ -252,7 +262,7 @@ func (h *SubscriptionHandler) subscriptionNodes(ctx context.Context, planID, lan
 	for rows.Next() {
 		var node subscriptionNode
 		if err := rows.Scan(
-			&node.ID, &node.RouteID, &node.Name, &node.IP, &node.Port, &node.PublicPort,
+			&node.ID, &node.RouteID, &node.Name, &node.IP, &node.Port, &node.PublicPort, &node.TierPort,
 			&node.Status, &node.RealityPublicKey, &node.RealityShortID,
 			&node.TLSCertFile, &node.TLSKeyFile, &node.TLSDomain,
 			&node.VmessPort, &node.TrojanPort, &node.SSPort, &node.SSPassword,
@@ -262,7 +272,7 @@ func (h *SubscriptionHandler) subscriptionNodes(ctx context.Context, planID, lan
 			&node.RealityPorts, &node.RealitySNI, &node.RealityStatus,
 			&node.ConfigHash, &node.XrayRunning, &node.HeartbeatFresh, &node.DeviceBandwidthReady,
 			&node.AppliedInbounds, &node.WireGuardInbound.ID, &node.WireGuardInbound.Settings,
-			&node.Hysteria2Inbound.ID, &node.Hysteria2Inbound.Settings,
+			&node.Hysteria2Inbound.ID, &node.Hysteria2Inbound.Settings, &node.Tags,
 		); err != nil {
 			return nil, err
 		}
@@ -298,6 +308,54 @@ func (h *SubscriptionHandler) renderDeviceSubscription(c *fiber.Ctx, ctx context
 	var contentType string
 
 	switch format {
+	case formatProximaIOS, formatProximaAndroid:
+		nodeInfos := buildNodeInfoList(nodes, deviceUUID, speedMbps, deviceWGPrivateKey, deviceWGAddress)
+		mobileNodes := make([]subscription.NodeInfo, 0, len(nodeInfos))
+		for _, node := range nodeInfos {
+			if (format == formatProximaAndroid && node.Protocol == "vless_reality") || (format == formatProximaIOS && subscription.TCPProtocol(node.Protocol)) {
+				mobileNodes = append(mobileNodes, node)
+			}
+		}
+		if len(mobileNodes) == 0 {
+			return noReadyServers(c)
+		}
+		profile, _, _, err := loadRoutingProfile(ctx, h.db)
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to load routing profile"})
+		}
+		mobileCtx, cancel := context.WithTimeout(c.UserContext(), 25*time.Second)
+		defer cancel()
+		resolver := h.resolveMobile
+		if format == formatProximaAndroid {
+			resolver = h.resolveAndroid
+		}
+		profile, providers, err := resolver(mobileCtx, profile)
+		if err != nil {
+			log.Printf("mobile subscription rule provider: %v", err)
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "mobile routing rules unavailable"})
+		}
+		if format == formatProximaIOS {
+			// The iOS importer cannot express UDP+443 without logical rules.
+			// Its profile intentionally omits this block; Android retains it.
+			profile.BlockQUIC = false
+			body, err = subscription.GenerateIOSClash(mobileNodes, deviceUUID, profile)
+			contentType = "text/yaml; charset=utf-8"
+		} else {
+			var metadata []byte
+			metadata, err = subscription.GenerateAndroidRouting(profile, providers, mobileNodes)
+			if err == nil {
+				links := make([]string, 0, len(mobileNodes)+1)
+				for _, node := range mobileNodes {
+					links = append(links, buildMobileVLESSLink(deviceUUID, node))
+				}
+				links = append(links, "# proxima-routing-rules:"+base64.StdEncoding.EncodeToString(metadata))
+				body = []byte(strings.Join(links, "\n"))
+			}
+			contentType = "text/plain; charset=utf-8"
+		}
+		if err != nil {
+			return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{"error": "mobile routing profile unsupported", "detail": err.Error()})
+		}
 	case formatClashMeta, formatClash:
 		nodeInfos := buildNodeInfoList(nodes, deviceUUID, speedMbps, deviceWGPrivateKey, deviceWGAddress)
 		if format == formatClash {
@@ -309,7 +367,17 @@ func (h *SubscriptionHandler) renderDeviceSubscription(c *fiber.Ctx, ctx context
 			return noReadyServers(c)
 		}
 		infoLabels := buildPlanInfoLabels(user)
-		result, err := subscription.GenerateClash(nodeInfos, deviceUUID, infoLabels)
+		var result []byte
+		var err error
+		if format == formatClash {
+			result, err = subscription.GenerateClash(nodeInfos, deviceUUID, infoLabels)
+		} else {
+			profile, _, _, loadErr := loadRoutingProfile(ctx, h.db)
+			if loadErr != nil {
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to load routing profile"})
+			}
+			result, err = subscription.GenerateRoutedClash(nodeInfos, deviceUUID, infoLabels, profile)
+		}
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to generate clash config"})
 		}
@@ -410,7 +478,7 @@ func (h *SubscriptionHandler) renderDeviceSubscription(c *fiber.Ctx, ctx context
 			if node.RealityReady {
 				ports := node.RealityPorts
 				if speedMbps > 0 {
-					port := speedtier.VlessPort(node.Port, speedMbps)
+					port := speedtier.TierPort(node.Port, node.TierPort, speedMbps)
 					ports = nil
 					if slices.Contains(node.GeneratedRealityPorts, port) {
 						ports = []int{port}
@@ -623,15 +691,16 @@ func buildNodeInfoList(nodes []subscriptionNode, userUUID string, speedMbps int,
 				continue
 			}
 			if info, ok := relayedNodeInfo(node, deviceWGPrivateKey, deviceWGAddress); ok {
-				infos = append(infos, info)
+				infos = append(infos, withExitMetadata(info, node))
 			}
 			continue
 		}
+		first := len(infos)
 
 		if node.RealityReady {
 			ports := node.RealityPorts
 			if speedMbps > 0 {
-				port := speedtier.VlessPort(node.Port, speedMbps)
+				port := speedtier.TierPort(node.Port, node.TierPort, speedMbps)
 				ports = nil
 				if slices.Contains(node.GeneratedRealityPorts, port) {
 					ports = []int{port}
@@ -657,6 +726,7 @@ func buildNodeInfoList(nodes []subscriptionNode, userUUID string, speedMbps int,
 		// Limited devices remain VLESS-only: other engines do not share this
 		// authenticated per-device egress interface.
 		if speedMbps > 0 {
+			stampExitMetadata(infos[first:], node)
 			continue
 		}
 
@@ -721,8 +791,21 @@ func buildNodeInfoList(nodes []subscriptionNode, userUUID string, speedMbps int,
 				})
 			}
 		}
+		stampExitMetadata(infos[first:], node)
 	}
 	return infos
+}
+
+func withExitMetadata(info subscription.NodeInfo, node subscriptionNode) subscription.NodeInfo {
+	info.NodeID = node.ID
+	info.Tags = node.Tags
+	return info
+}
+
+func stampExitMetadata(infos []subscription.NodeInfo, node subscriptionNode) {
+	for i := range infos {
+		infos[i] = withExitMetadata(infos[i], node)
+	}
 }
 
 // firstWireGuardNodeInfo returns a standalone wireguard NodeInfo for the
@@ -808,6 +891,11 @@ func buildVLESSLink(uuid string, node subscriptionNode, port int, fragment strin
 		url.QueryEscape(node.RealityShortID),
 		url.PathEscape(fragment+" VLESS"),
 	)
+}
+
+func buildMobileVLESSLink(uuid string, node subscription.NodeInfo) string {
+	return fmt.Sprintf("vless://%s@%s?type=tcp&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&flow=xtls-rprx-vision#%s",
+		uuid, net.JoinHostPort(node.IP, strconv.Itoa(node.Port)), url.QueryEscape(node.ServerName), url.QueryEscape(node.RealityPublicKey), url.QueryEscape(node.RealityShortID), url.PathEscape(node.Name))
 }
 
 func buildVMESSLink(uuid string, node subscriptionNode, port int, fragment string) string {

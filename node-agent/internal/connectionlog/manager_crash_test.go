@@ -101,10 +101,10 @@ func TestPipeline_SIGKILLAgentResumesSocketAndReplaysFrozenHTTP(t *testing.T) {
 	must(t, command.Start())
 	joined := false
 	defer func() {
-		input.Close()
+		_ = input.Close()
 		if !joined {
-			command.Process.Kill()
-			command.Wait()
+			_ = command.Process.Kill()
+			_ = command.Wait()
 		}
 		<-scannerDone
 	}()
@@ -134,7 +134,9 @@ func TestPipeline_SIGKILLAgentResumesSocketAndReplaysFrozenHTTP(t *testing.T) {
 	wire.mu.Lock()
 	wire.fail = true
 	wire.mu.Unlock()
-	fmt.Fprintln(input, "upload")
+	if _, err := fmt.Fprintln(input, "upload"); err != nil {
+		t.Fatal(err)
+	}
 	receive("UPLOAD history request status 503")
 	boot, sequence := obs.BootID(), obs.Hello().LastSequence
 

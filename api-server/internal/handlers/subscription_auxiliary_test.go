@@ -150,7 +150,7 @@ func auxiliaryRequest(t *testing.T, app *fiber.App, method, path, body string, s
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != status {
 		t.Fatalf("%s returned %d, want %d", method, resp.StatusCode, status)
 	}

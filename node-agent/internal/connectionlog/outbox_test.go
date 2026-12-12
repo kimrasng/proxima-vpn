@@ -260,7 +260,9 @@ func TestUploader_DrainsReservedLossWithoutActiveProducer(t *testing.T) {
 	h.CollectionEpoch = wire.cfg.CollectionEpoch
 	_, err := m.out.hello(h)
 	must(t, err)
-	m.out.noteLoss("xray", m.out.disk.Sources["xray"], "disk_error")
+	if err := m.out.noteLoss("xray", m.out.disk.Sources["xray"], "disk_error"); err != nil {
+		t.Fatal(err)
+	}
 	must(t, m.out.saveState())
 	// When uploading with no registered source and no detailed segments.
 	must(t, m.UploadOnce(context.Background()))

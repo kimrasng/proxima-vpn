@@ -87,6 +87,11 @@ export default function NodeInbounds() {
   const [ssPassword, setSsPassword] = useState("");
   const [showInboundErrors, setShowInboundErrors] = useState(false);
   const [showTlsErrors, setShowTlsErrors] = useState(false);
+  const runtimeStatusLabels = {
+    ready: t("admin.nodeInbounds.runtime.ready"),
+    pending: t("admin.nodeInbounds.runtime.pending"),
+    certificate_required: t("admin.nodeInbounds.runtime.certificate_required"),
+  };
   const inboundErrors = {
     port: !port.trim() ? t("admin.nodeInbounds.field.portRequired") :
       !Number.isInteger(Number(port)) || Number(port) < 1 || Number(port) > 65535
@@ -369,7 +374,7 @@ export default function NodeInbounds() {
               cell: (item) => {
                 if (item.enabled && item.runtime_status) {
                   return <StatusIndicator type={item.runtime_status === "ready" ? "success" : "pending"}>
-                    {t(`admin.nodeInbounds.runtime.${item.runtime_status}`)}
+                    {runtimeStatusLabels[item.runtime_status]}
                   </StatusIndicator>;
                 }
                 return <StatusIndicator type={item.enabled ? "success" : "stopped"}>
@@ -436,7 +441,9 @@ export default function NodeInbounds() {
             </FormField>
 
             {(protocol === "wireguard" || protocol === "hysteria2") && (
-              <Box variant="small" color="text-body-secondary">{t(`admin.nodeInbounds.runtime.${protocol}`)}</Box>
+              <Box variant="small" color="text-body-secondary">
+                {protocol === "wireguard" ? t("admin.nodeInbounds.runtime.wireguard") : t("admin.nodeInbounds.runtime.hysteria2")}
+              </Box>
             )}
 
             <FormField label={t("admin.nodeInbounds.field.port")} errorText={showInboundErrors ? inboundErrors.port : undefined}>

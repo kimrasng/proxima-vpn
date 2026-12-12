@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"os"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ func (s *Server) registerRoutes() {
 	}
 
 	api := s.app.Group("/api/v1")
+	api.Get("/promo/:code", handlers.NewPromoLandingHandler(s.db).Get)
 
 	loginLimiter := limiter.New(limiter.Config{
 		Max:        10,
@@ -53,6 +55,18 @@ func (s *Server) registerRoutes() {
 	nodeAgent.Get("/connection-history/config", nodeAgentHandler.SyncConnectionHistoryBindings)
 	historyHandler := handlers.NewConnectionHistoryHandler(services.NewConnectionHistoryService(s.db), services.NewActivityService(s.db))
 	historyHandler.RegisterRoutes(nodeAgent, admin)
+
+	adminAccounts := handlers.NewAdminAccountsHandler(s.db)
+	admin.Get("/me", adminAccounts.Me)
+	admin.Patch("/me", adminAccounts.UpdateMe)
+	admin.Post("/me/password", loginLimiter, adminAccounts.ChangeMyPassword(adminAuthHandler.IssueToken))
+	admin.Get("/admins/directory", adminAccounts.Directory)
+	owners := admin.Group("/admins", middleware.RequireAdminOwner())
+	owners.Get("", adminAccounts.List)
+	owners.Post("", adminAccounts.Create)
+	owners.Patch("/:id", adminAccounts.Update)
+	owners.Post("/:id/password", adminAccounts.ResetPassword)
+	owners.Delete("/:id", adminAccounts.Delete)
 
 	admin2FA := handlers.NewAdmin2FAHandler(s.db)
 	twoFA := admin.Group("/auth/2fa")
@@ -133,7 +147,7 @@ func (s *Server) registerRoutes() {
 	adminUsers.Post("/:id/plan-grants", adminPlanGrantHandler.Grant)
 	adminUsers.Get("/:id/orders/:orderId/receipt", handlers.NewUserCheckoutHandler(s.db, s.payments).AdminReceipt)
 
-	adminOrderHandler := handlers.NewAdminOrderHandler(s.db)
+	adminOrderHandler := handlers.NewAdminOrderHandler(s.db, s.payments)
 	adminOrders := admin.Group("/orders")
 	adminOrders.Get("/", adminOrderHandler.List)
 	adminOrders.Get("/:id/audit", adminOrderHandler.Audit)
@@ -147,19 +161,105 @@ func (s *Server) registerRoutes() {
 	adminPromotions.Put("/:id", adminPromotionHandler.Update)
 	adminPromotions.Delete("/:id", adminPromotionHandler.Delete)
 
+	freeTrials := handlers.NewAdminFreeTrialHandler(s.db)
+	admin.Get("/free-trials", freeTrials.List)
+	admin.Post("/free-trials", freeTrials.Create)
+	admin.Put("/free-trials/:id", freeTrials.Update)
+	admin.Delete("/free-trials/:id", freeTrials.Delete)
+	affiliates := handlers.NewAdminAffiliateHandler(s.db)
+	admin.Get("/affiliates", affiliates.List)
+	admin.Post("/affiliates", affiliates.Create)
+	admin.Put("/affiliates/:id", affiliates.Update)
+	admin.Delete("/affiliates/:id", affiliates.Delete)
+	admin.Get("/affiliates/:id/commissions", affiliates.Commissions)
+	admin.Put("/affiliates/:id/commissions/:commissionId/paid", affiliates.MarkPaid)
+	promoPages := handlers.NewAdminPromoPageHandler(s.db)
+	admin.Get("/promo-pages/:code", promoPages.Get)
+	admin.Put("/promo-pages/:code", promoPages.Put)
+
 	admin.Get("/reset-tickets", resetTicketHandler.ListGrants)
+
+	oauthHandler := handlers.NewOAuthHandler(s.db, s.config.Server.PanelURL)
+	oauthApps := admin.Group("/oauth-apps")
+	oauthApps.Get("/", oauthHandler.ListClients)
+	oauthApps.Get("/scopes", oauthHandler.Scopes)
+	oauthApps.Post("/", oauthHandler.CreateClient)
+	oauthApps.Put("/:id", oauthHandler.UpdateClient)
+	oauthApps.Post("/:id/secret", oauthHandler.RotateSecret)
+	oauthApps.Delete("/:id", oauthHandler.DeleteClient)
+	oauthApps.Get("/:id/users", oauthHandler.ListAppUsers)
+	oauthApps.Delete("/:id/users", oauthHandler.RevokeAllAppUsers)
+	oauthApps.Delete("/:id/users/:user_id", oauthHandler.RevokeAppUser)
 	admin.Post("/reset-tickets", resetTicketHandler.Grant)
 
 	adminSettingsHandler := handlers.NewAdminSettingsHandler(s.db)
+	releaseLimiter := limiter.New(limiter.Config{
+		Max: 10, Expiration: time.Minute,
+		KeyGenerator: func(c *fiber.Ctx) string { return "server-release:" + c.IP() },
+		LimitReached: func(c *fiber.Ctx) error {
+			return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{"error": "too many release checks, try again in a minute"})
+		},
+	})
+	admin.Get("/system-updates/latest", middleware.RequireAdminOwner(), releaseLimiter, handlers.NewServerReleaseHandler(nil).Latest)
+	if s.releaseWatch != nil {
+		admin.Get("/system-updates/watch", middleware.RequireAdminOwner(), s.releaseWatch.State)
+		admin.Put("/system-updates/watch", middleware.RequireAdminOwner(), releaseLimiter, s.releaseWatch.Configure)
+	}
+	serverUpdateControl := handlers.NewServerUpdateControlHandler(s.db, services.NewActivityService(s.db))
+	admin.Get("/system-updates/status", middleware.RequireAdminOwner(), serverUpdateControl.Status)
+	admin.Get("/system-updates/preflight", middleware.RequireAdminOwner(), serverUpdateControl.Preflight)
+	admin.Get("/system-updates/candidate", middleware.RequireAdminOwner(), serverUpdateControl.Candidate)
+	admin.Get("/system-updates/prepare", middleware.RequireAdminOwner(), serverUpdateControl.PreparationStatus)
+	admin.Post("/system-updates/prepare", middleware.RequireAdminOwner(), loginLimiter, serverUpdateControl.Prepare)
+	admin.Post("/system-updates/apply", middleware.RequireAdminOwner(), loginLimiter, serverUpdateControl.Apply)
 	admin.Get("/settings", adminSettingsHandler.List)
 	admin.Put("/settings", adminSettingsHandler.Update)
+	settingsTestLimiter := limiter.New(limiter.Config{
+		Max: 10, Expiration: time.Minute,
+		KeyGenerator: func(c *fiber.Ctx) string { return "settings-test:" + c.IP() },
+		LimitReached: func(c *fiber.Ctx) error {
+			return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{"error": "too many connection tests, try again in a minute"})
+		},
+	})
+	admin.Post("/settings/test/s3", settingsTestLimiter, adminSettingsHandler.TestS3)
+	admin.Post("/settings/test/telegram", settingsTestLimiter, adminSettingsHandler.TestTelegram)
 
 	adminAnnouncementHandler := handlers.NewAdminAnnouncementHandler(s.db)
+	supportHandler := handlers.NewSupportHandler(s.db, s.mailer, s.config.Server.PanelURL)
+	adminSupport := admin.Group("/support")
+	adminSupport.Get("/summary", supportHandler.AdminSummary)
+	adminSupport.Get("/tickets", supportHandler.AdminListTickets)
+	adminSupport.Get("/tickets/:id", supportHandler.AdminGetTicket)
+	adminSupport.Post("/tickets/:id/messages", supportHandler.AdminReply)
+	adminSupport.Patch("/tickets/:id", supportHandler.AdminUpdateTicket)
+	adminSupport.Delete("/tickets/:id", supportHandler.AdminDeleteTicket)
+	adminSupport.Get("/categories", supportHandler.AdminListCategories)
+	adminSupport.Post("/categories", supportHandler.AdminCreateCategory)
+	adminSupport.Put("/categories/:id", supportHandler.AdminUpdateCategory)
+	adminSupport.Delete("/categories/:id", supportHandler.AdminDeleteCategory)
+	adminSupport.Get("/faqs", supportHandler.AdminListFAQs)
+	adminSupport.Post("/faqs", supportHandler.AdminCreateFAQ)
+	adminSupport.Put("/faqs/:id", supportHandler.AdminUpdateFAQ)
+	adminSupport.Delete("/faqs/:id", supportHandler.AdminDeleteFAQ)
+
 	adminAnnouncements := admin.Group("/announcements")
 	adminAnnouncements.Get("/", adminAnnouncementHandler.List)
 	adminAnnouncements.Post("/", adminAnnouncementHandler.Create)
+	adminAnnouncements.Post("/preview", adminAnnouncementHandler.Preview)
 	adminAnnouncements.Put("/:id", adminAnnouncementHandler.Update)
 	adminAnnouncements.Delete("/:id", adminAnnouncementHandler.Delete)
+
+	guideHandler := handlers.NewGuideHandler(s.db)
+	adminGuides := admin.Group("/guides")
+	adminGuides.Get("/", guideHandler.ListGuides)
+	adminGuides.Post("/", guideHandler.CreateGuide)
+	adminGuides.Post("/preview", guideHandler.Preview)
+	adminGuides.Get("/categories", guideHandler.ListCategories)
+	adminGuides.Post("/categories", guideHandler.CreateCategory)
+	adminGuides.Put("/categories/:id", guideHandler.UpdateCategory)
+	adminGuides.Delete("/categories/:id", guideHandler.DeleteCategory)
+	adminGuides.Put("/:id", guideHandler.UpdateGuide)
+	adminGuides.Delete("/:id", guideHandler.DeleteGuide)
 
 	adminUploadHandler := handlers.NewAdminUploadHandler(&s.config.Storage, s.config.Server.PanelURL)
 	admin.Post("/uploads/image", adminUploadHandler.UploadImage)
@@ -187,6 +287,17 @@ func (s *Server) registerRoutes() {
 	subDomains.Get("/health", adminSubDomainHandler.Health)
 	subDomains.Put("/:id", adminSubDomainHandler.Update)
 	subDomains.Delete("/:id", adminSubDomainHandler.Delete)
+
+	adminRoutingHandler := handlers.NewAdminRoutingHandler(s.db)
+	routingProfile := admin.Group("/routing-profile")
+	routingProfile.Get("/", adminRoutingHandler.Get)
+	routingProfile.Put("/", adminRoutingHandler.Update)
+	routingProfile.Delete("/", adminRoutingHandler.Reset)
+	routingProfile.Post("/preview", adminRoutingHandler.Preview)
+	admin.Get("/node-tags", adminRoutingHandler.NodeTags)
+	admin.Get("/rule-sets/catalog", adminRoutingHandler.RuleSetCatalog)
+	admin.Get("/rule-sets/contents", adminRoutingHandler.RuleSetContents)
+	admin.Post("/rule-sets/decode", adminRoutingHandler.DecodeRuleSet)
 
 	if s.backupService != nil {
 		adminBackupHandler := handlers.NewAdminBackupHandler(s.backupService)
@@ -299,6 +410,7 @@ func (s *Server) registerRoutes() {
 
 	user := api.Group("/user")
 	user.Use(middleware.UserJWTMiddleware(s.config.JWT.Secret, s.db))
+	user.Get("/promotions/:code", handlers.NewPromoLandingHandler(s.db).Get)
 
 	userPlanHandler := handlers.NewUserPlanHandler(s.db)
 	user.Get("/plans", userPlanHandler.ListPlans)
@@ -309,6 +421,12 @@ func (s *Server) registerRoutes() {
 	user.Get("/orders", userOrderHandler.List)
 	user.Post("/orders/:id/cancel", userOrderHandler.Cancel)
 	user.Patch("/orders/:id/promotion", userOrderHandler.ApplyPromotion)
+	user.Delete("/orders/:id/promotion", userOrderHandler.RemovePromotion)
+	trialSubscription := handlers.NewUserTrialSubscriptionHandler(s.db, s.payments)
+	user.Get("/free-trials/subscription", trialSubscription.Current)
+	user.Post("/free-trials/subscription/cancel", trialSubscription.Cancel)
+	user.Post("/free-trials/subscription/confirm", trialSubscription.Confirm)
+	user.Post("/billing/portal", trialSubscription.BillingPortal)
 
 	userCheckoutHandler := handlers.NewUserCheckoutHandler(s.db, s.payments)
 	user.Post("/orders/:id/checkout", userCheckoutHandler.Start)
@@ -337,7 +455,93 @@ func (s *Server) registerRoutes() {
 	user.Put("/profile", userPortalHandler.UpdateProfile)
 	user.Get("/traffic", userPortalHandler.GetTrafficStats)
 	user.Post("/sub-token/regenerate", userPortalHandler.RegenerateSubToken)
-	user.Get("/announcements", userPortalHandler.ListAnnouncements)
+	user.Get("/announcements", userPortalHandler.ListLocalizedAnnouncements)
+
+	userSupportLimiter := limiter.New(limiter.Config{
+		Max: 30, Expiration: time.Minute,
+		KeyGenerator: func(c *fiber.Ctx) string { return c.Locals("user_id").(string) },
+		LimitReached: func(c *fiber.Ctx) error {
+			return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{"error": "too many support requests, try again shortly"})
+		},
+	})
+	userSupport := user.Group("/support")
+	userSupport.Get("/faq", supportHandler.ListFAQ)
+	userSupport.Get("/tickets", supportHandler.ListTickets)
+	userSupport.Post("/tickets", userSupportLimiter, supportHandler.CreateTicket)
+	userSupport.Get("/tickets/:id", supportHandler.GetTicket)
+	userSupport.Post("/tickets/:id/messages", userSupportLimiter, supportHandler.PostMessage)
+	userSupport.Post("/tickets/:id/close", supportHandler.CloseTicket)
+	userGuideHandler := handlers.NewGuideHandler(s.db)
+	user.Get("/guides", userGuideHandler.ListPublished)
+	user.Get("/guides/:id", userGuideHandler.GetPublished)
+
+	user.Get("/oauth/authorize", oauthHandler.AuthorizeInfo)
+	user.Post("/oauth/authorize", oauthHandler.AuthorizeDecision)
+	user.Get("/oauth/grants", oauthHandler.ListGrants)
+	user.Delete("/oauth/grants/:client_id", oauthHandler.RevokeGrant)
+
+	// Token endpoints authenticate the client app, not a user session, and are
+	// limited per address so a secret cannot be guessed at line rate.
+	oauthTokenLimiter := limiter.New(limiter.Config{
+		Max: 60, Expiration: time.Minute,
+		KeyGenerator: func(c *fiber.Ctx) string { return c.IP() },
+		LimitReached: func(c *fiber.Ctx) error {
+			return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{"error": "slow_down", "error_description": "too many token requests"})
+		},
+	})
+	oauthPublic := api.Group("/oauth")
+	oauthPublic.Post("/token", oauthTokenLimiter, oauthHandler.Token)
+	oauthPublic.Post("/revoke", oauthTokenLimiter, oauthHandler.Revoke)
+
+	// /api/v1/client is the OAuth resource API: the portal's own handlers,
+	// each behind the scope that covers it.
+	clientAPI := api.Group("/client", middleware.OAuthBearerMiddleware(oauthHandler.Service()))
+	clientAPI.Get("/profile", middleware.RequireScope(services.ScopeProfile), oauthHandler.ClientProfile)
+	clientAPI.Get("/subscription", middleware.RequireScope(services.ScopeSubscriptionRead), oauthHandler.ClientSubscription)
+	clientAPI.Get("/nodes", middleware.RequireScope(services.ScopeNodesRead), userPlanHandler.ListNodes)
+	clientAPI.Get("/summary", middleware.RequireScope(services.ScopePlanRead), userPortalHandler.GetSummary)
+	clientAPI.Get("/reset-tickets", middleware.RequireScope(services.ScopeResetTicketsRead), resetTicketHandler.ListMine)
+	clientAPI.Get("/reset-tickets/history", middleware.RequireScope(services.ScopeResetTicketsRead), resetTicketHandler.ListMyHistory)
+	clientAPI.Post("/reset-tickets/:id/redeem", middleware.RequireScope(services.ScopeResetTicketsRedeem), resetTicketHandler.Redeem)
+
+	// Everything else the web portal can do, except passkeys, connected-app
+	// management and email/password changes, which stay portal-only.
+	need := middleware.RequireScope
+	clientAPI.Put("/profile", need(services.ScopeProfileWrite), middleware.ProfileFieldsForApps(), userPortalHandler.UpdateProfile)
+	clientAPI.Get("/subscription-domains", need(services.ScopeSubscriptionRead), userSubDomainHandler.List)
+	clientAPI.Post("/sub-token/regenerate", need(services.ScopeSubscriptionWrite), userPortalHandler.RegenerateSubToken)
+	clientAPI.Get("/traffic", need(services.ScopePlanRead), userPortalHandler.GetTrafficStats)
+	clientAPI.Get("/plans", need(services.ScopeOrdersRead), userPlanHandler.ListPlans)
+
+	clientAPI.Get("/orders", need(services.ScopeOrdersRead), userOrderHandler.List)
+	clientAPI.Get("/orders/:id/receipt", need(services.ScopeOrdersRead), userCheckoutHandler.Receipt)
+	clientAPI.Get("/payment-providers", need(services.ScopeOrdersRead), userCheckoutHandler.ListProviders)
+	clientAPI.Get("/free-trials/subscription", need(services.ScopeOrdersRead), trialSubscription.Current)
+	clientAPI.Get("/promotions/:code", need(services.ScopeOrdersRead), handlers.NewPromoLandingHandler(s.db).Get)
+	clientAPI.Post("/orders", need(services.ScopeOrdersWrite), userOrderHandler.Create)
+	clientAPI.Post("/orders/:id/cancel", need(services.ScopeOrdersWrite), userOrderHandler.Cancel)
+	clientAPI.Patch("/orders/:id/promotion", need(services.ScopeOrdersWrite), userOrderHandler.ApplyPromotion)
+	clientAPI.Delete("/orders/:id/promotion", need(services.ScopeOrdersWrite), userOrderHandler.RemovePromotion)
+	clientAPI.Post("/orders/:id/checkout", need(services.ScopeOrdersWrite), userCheckoutHandler.Start)
+	clientAPI.Post("/orders/:id/checkout/confirm", need(services.ScopeOrdersWrite), userCheckoutHandler.Confirm)
+	clientAPI.Post("/free-trials/subscription/cancel", need(services.ScopeOrdersWrite), trialSubscription.Cancel)
+	clientAPI.Post("/free-trials/subscription/confirm", need(services.ScopeOrdersWrite), trialSubscription.Confirm)
+	clientAPI.Post("/billing/portal", need(services.ScopeOrdersWrite), trialSubscription.BillingPortal)
+
+	clientAPI.Get("/devices", need(services.ScopeDevicesRead), userDeviceHandler.List)
+	clientAPI.Post("/devices", need(services.ScopeDevicesWrite), userDeviceHandler.Create)
+	clientAPI.Delete("/devices/:id", need(services.ScopeDevicesWrite), userDeviceHandler.Delete)
+
+	clientAPI.Get("/support/faq", need(services.ScopeSupportRead), supportHandler.ListFAQ)
+	clientAPI.Get("/support/tickets", need(services.ScopeSupportRead), supportHandler.ListTickets)
+	clientAPI.Get("/support/tickets/:id", need(services.ScopeSupportRead), supportHandler.GetTicket)
+	clientAPI.Post("/support/tickets", need(services.ScopeSupportWrite), userSupportLimiter, supportHandler.CreateTicket)
+	clientAPI.Post("/support/tickets/:id/messages", need(services.ScopeSupportWrite), userSupportLimiter, supportHandler.PostMessage)
+	clientAPI.Post("/support/tickets/:id/close", need(services.ScopeSupportWrite), supportHandler.CloseTicket)
+
+	clientAPI.Get("/announcements", need(services.ScopeContentRead), userPortalHandler.ListLocalizedAnnouncements)
+	clientAPI.Get("/guides", need(services.ScopeContentRead), userGuideHandler.ListPublished)
+	clientAPI.Get("/guides/:id", need(services.ScopeContentRead), userGuideHandler.GetPublished)
 
 	subscriptionHandler := handlers.NewSubscriptionHandler(s.db, s.config.Subscription.UpdateInterval)
 	user.Get("/connection-options", subscriptionHandler.ConnectionOptions)
@@ -366,6 +570,14 @@ func (s *Server) registerRoutes() {
 	webhooks.Post("/:provider", paymentWebhookHandler.Receive)
 
 	s.app.Get("/health", func(c *fiber.Ctx) error {
+		return c.JSON(fiber.Map{"status": "ok"})
+	})
+	s.app.Get("/ready", func(c *fiber.Ctx) error {
+		ctx, cancel := context.WithTimeout(c.UserContext(), 2*time.Second)
+		defer cancel()
+		if s.db == nil || s.redis == nil || s.db.Ping(ctx) != nil || s.redis.Ping(ctx).Err() != nil {
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"status": "not_ready"})
+		}
 		return c.JSON(fiber.Map{"status": "ok"})
 	})
 

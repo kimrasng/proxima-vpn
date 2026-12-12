@@ -93,8 +93,8 @@ func (s controlSource) Dial(ctx context.Context) (net.Conn, error) {
 func (s controlSource) serve(ctx context.Context, conn net.Conn) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer func() { _ = conn.Close() }()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	hello := s.control.Hello()
 	if hello.ProducerID != s.id || sendControl(conn, hello) != nil {
@@ -131,7 +131,7 @@ func (s controlSource) serve(ctx context.Context, conn net.Conn) {
 			}
 		}
 	}()
-	defer func() { cancel(); conn.Close(); <-done }()
+	defer func() { cancel(); _ = conn.Close(); <-done }()
 	var cursor nodeprov.HistoryU64
 	var resumed bool
 	flush := func() error {
@@ -206,7 +206,7 @@ func (s controlSource) serve(ctx context.Context, conn net.Conn) {
 					if !errors.As(err, &controlErr) {
 						controlErr = &nodeprov.HistoryError{Op: "error", ConfigRevision: command.ConfigRevision, Code: "export_unavailable"}
 					}
-					sendControl(conn, *controlErr)
+					_ = sendControl(conn, *controlErr)
 					return
 				}
 				if err := flush(); err != nil {

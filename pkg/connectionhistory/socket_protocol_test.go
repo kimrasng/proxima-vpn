@@ -35,7 +35,7 @@ func TestSocketFragmentedControlsAndFutureACK(t *testing.T) {
 	o, path := socketFixture(t)
 	conn, err := net.Dial("unix", path)
 	check(t, err)
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	check(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
 	reader := bufio.NewReader(conn)
 	line, err := reader.ReadBytes('\n')
@@ -81,7 +81,7 @@ func TestSocketRefusesExistingEndpointAndPublicDirectory(t *testing.T) {
 	}
 	root, err := os.MkdirTemp("/tmp", "history-public-")
 	check(t, err)
-	defer os.RemoveAll(root)
+	defer func() { _ = os.RemoveAll(root) }()
 	check(t, os.Chmod(root, 0755))
 	if s, err := o.Listen(context.Background(), filepath.Join(root, "public.sock")); err == nil {
 		check(t, s.Close())

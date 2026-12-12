@@ -73,7 +73,7 @@ func (c *APIClient) historyRequest(ctx context.Context, method, suffix string, b
 	if err != nil {
 		return nil, fmt.Errorf("history request: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, ConnectionHistoryMaxBatch+1))
 	if err != nil {
 		return nil, err

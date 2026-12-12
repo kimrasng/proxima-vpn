@@ -86,7 +86,7 @@ func (s *ConnectionHistoryService) Ingest(ctx context.Context, node string, batc
 	if err != nil {
 		return ack, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	if err = ensureHistoryControl(ctx, tx, node); err != nil {
 		return ack, err
 	}

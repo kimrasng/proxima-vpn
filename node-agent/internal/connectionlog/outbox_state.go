@@ -77,33 +77,33 @@ func openOutbox(dir string, clock func() time.Time) (*outbox, error) {
 	}
 	o := &outbox{dir: dir, state: f, limit: MaxOutboxBytes, clock: clock, sync: (*os.File).Sync}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, fmt.Errorf("history directory already owned: %w", err)
 	}
 	if err := o.loadState(); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	if err := errors.Join(o.syncDir(o.dir), o.syncDir(filepath.Dir(o.dir))); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	if err := o.recoverRecords(); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	o.unclean = o.disk.Active
 	if o.unclean {
 		for id, cp := range o.disk.Sources {
 			if err := o.noteLoss(id, cp, "producer_lost"); err != nil {
-				f.Close()
+				_ = f.Close()
 				return nil, err
 			}
 		}
 	}
 	o.disk.Active = true
 	if err := o.saveState(); err != nil {
-		f.Close()
+		_ = f.Close()
 		return nil, err
 	}
 	return o, nil
@@ -179,7 +179,7 @@ func (o *outbox) syncDir(path string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	return o.sync(f)
 }
 
@@ -188,7 +188,10 @@ func (o *outbox) publish(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer func() { f.Close(); os.Remove(path + ".tmp") }()
+	defer func() {
+		_ = f.Close()
+		_ = os.Remove(path + ".tmp")
+	}()
 	if n, err := f.Write(data); err != nil {
 		return err
 	} else if n != len(data) {

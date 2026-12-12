@@ -26,7 +26,7 @@ func TestCollectionScopeSocketAppliedOFFWaitsForReset(t *testing.T) {
 	})
 	conn, err := net.Dial("unix", path)
 	check(t, err)
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	check(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
 	reader := bufio.NewReader(conn)
 	line, err := reader.ReadBytes('\n')

@@ -23,7 +23,7 @@ func (r *ConnectionHistoryRetention) RunOnce(ctx context.Context, now time.Time)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext(current_database()),hashtext('connection-history-retention'))`); err != nil {
 		return err
 	}

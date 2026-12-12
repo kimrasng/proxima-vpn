@@ -11,5 +11,5 @@ func CloseTransportPeer(peer TransportPeer) error {
 
 // ProbeTransportClose is unsupported outside Linux.
 func ProbeTransportClose() error {
-	return errors.New("closing over-limit connections is unsupported on this platform")
+	return errors.ErrUnsupported
 }

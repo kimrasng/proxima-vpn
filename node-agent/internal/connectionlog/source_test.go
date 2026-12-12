@@ -32,7 +32,7 @@ func TestSource_WithholdsACKWhenAnyDurabilityBoundaryFails(t *testing.T) {
 			path := filepath.Join(dir, "s")
 			listener, err := net.Listen("unix", path)
 			must(t, err)
-			defer listener.Close()
+			defer func() { _ = listener.Close() }()
 			must(t, os.Chmod(path, 0o600))
 			must(t, m.Register(NewUnixSource("xray", path)))
 			h, event := fixture(t)
@@ -44,8 +44,8 @@ func TestSource_WithholdsACKWhenAnyDurabilityBoundaryFails(t *testing.T) {
 					serverDone <- err
 					return
 				}
-				defer conn.Close()
-				stop := context.AfterFunc(ctx, func() { conn.Close() })
+				defer func() { _ = conn.Close() }()
+				stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 				defer stop()
 				if err := sendControl(conn, h); err != nil {
 					serverDone <- err

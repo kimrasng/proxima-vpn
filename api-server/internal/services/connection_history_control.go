@@ -106,7 +106,7 @@ func (s *ConnectionHistoryService) BulkControl(ctx context.Context, cmd Connecti
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	configs := make(map[string]ConnectionHistoryConfig)
 	reasons := make(map[string]string)
 	for _, n := range nodes {

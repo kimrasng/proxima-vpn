@@ -30,8 +30,8 @@ func (m *Manager) collect(ctx context.Context, w *producerWorker) error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer func() { _ = conn.Close() }()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	reader := bufio.NewReaderSize(conn, nodeprov.HistoryMaxControlLine)
 	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
@@ -83,7 +83,7 @@ func (m *Manager) collect(ctx context.Context, w *producerWorker) error {
 			}
 		}
 	}()
-	defer func() { cancel(); conn.Close(); <-done }()
+	defer func() { cancel(); _ = conn.Close(); <-done }()
 	var sent *nodeprov.HistoryApply
 	var policyEpoch *nodeprov.HistoryUUID
 	initialOFF := !hello.Enabled && hello.CollectionEpoch == nil && hello.LastSequence == 0

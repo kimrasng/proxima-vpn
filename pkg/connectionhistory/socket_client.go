@@ -135,7 +135,7 @@ func (s *Server) serveClient(ctx context.Context, conn *net.UnixConn) {
 // Closing a peer is shutdown, not a source of observation loss. Network errors
 // leave replay untouched; reconnect resumes from the durable collector cursor.
 func closeClient(conn *net.UnixConn) {
-	conn.Close()
+	_ = conn.Close()
 }
 func writeControl(conn *net.UnixConn, c nodeprov.HistoryControl) error {
 	line, err := encodeControl(c)

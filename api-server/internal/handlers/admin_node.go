@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/proximavpn/proxima-vpn/api-server/internal/services"
+	"github.com/proximavpn/proxima-vpn/api-server/internal/services/subscription"
 	"github.com/proximavpn/proxima-vpn/pkg/crypto"
 	"github.com/proximavpn/proxima-vpn/pkg/lang"
 	"github.com/proximavpn/proxima-vpn/pkg/nodeprov"
@@ -98,12 +99,16 @@ type generateTokenResponse struct {
 // provisionNodeRequest carries the operator's provisioning choices. Every field
 // is optional so an empty body still yields a usable token.
 type provisionNodeRequest struct {
-	OSFamily           string              `json:"os_family"`
-	Role               string              `json:"role"`
-	Name               string              `json:"name"`
-	Country            string              `json:"country"`
-	Region             string              `json:"region"`
-	Port               int                 `json:"port"`
+	OSFamily string `json:"os_family"`
+	Role     string `json:"role"`
+	Name     string `json:"name"`
+	Country  string `json:"country"`
+	Region   string `json:"region"`
+	Port     int    `json:"port"`
+	// PublicPort is the external port the host forwards to Port, for VMs whose
+	// provider exposes only mapped ports. It also pins the speed-limited
+	// endpoint to Port, since the 20001-22000 tier range cannot be forwarded.
+	PublicPort         *int                `json:"public_port"`
 	TrafficMultiplier  *float64            `json:"traffic_multiplier"`
 	MaxConcurrentConns *int                `json:"max_concurrent_conns"`
 	FirewallPreset     string              `json:"firewall_preset"`
@@ -162,6 +167,14 @@ func (h *AdminNodeHandler) GenerateToken(c *fiber.Ctx) error {
 		port = nodeprov.DefaultServicePort
 	}
 
+	var tierPort *int
+	if req.PublicPort != nil {
+		if *req.PublicPort < 1 || *req.PublicPort > 65535 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "public_port must be between 1 and 65535"})
+		}
+		tierPort = &port
+	}
+
 	specs, err := nodeprov.ResolvePorts(role, preset, port, req.CustomPorts)
 	if err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -204,12 +217,13 @@ func (h *AdminNodeHandler) GenerateToken(c *fiber.Ctx) error {
 		context.Background(),
 		`INSERT INTO nodes (name, reg_token, api_key, country, region, ip, port, status,
 		                    os_family, role, traffic_multiplier, max_concurrent_conns,
-		                    firewall_preset, firewall_ports)
+		                    firewall_preset, firewall_ports, public_port, tier_port)
 		 VALUES ($1, $2, 'pending', $3, $4, '0.0.0.0'::inet, $5, 'pending',
-		         $6, $7, $8, $9, $10, $11)
+		         $6, $7, $8, $9, $10, $11, $12, $13)
 		 RETURNING id::text`,
 		name, token, req.Country, req.Region, port,
 		string(osFamily), string(role), multiplier, maxConns, string(preset), ports,
+		req.PublicPort, tierPort,
 	).Scan(&nodeID)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
@@ -219,7 +233,7 @@ func (h *AdminNodeHandler) GenerateToken(c *fiber.Ctx) error {
 
 	return c.JSON(generateTokenResponse{
 		Token:          token,
-		InstallCommand: h.buildInstallCommand(osFamily, token, name, req.Country, req.Region, port, ports),
+		InstallCommand: h.buildInstallCommand(osFamily, token, name, req.Country, req.Region, port, ports, req.PublicPort),
 		NodeID:         nodeID,
 		FirewallPorts:  ports,
 	})
@@ -232,7 +246,7 @@ func (h *AdminNodeHandler) GenerateToken(c *fiber.Ctx) error {
 // Alpine ships neither bash nor process substitution (its login shell is
 // busybox ash), so there the script is downloaded to a file and run with a bash
 // installed first; every other family keeps the bash <(curl ...) form.
-func (h *AdminNodeHandler) buildInstallCommand(osFamily nodeprov.OSFamily, token, name, country, region string, port int, ports string) string {
+func (h *AdminNodeHandler) buildInstallCommand(osFamily nodeprov.OSFamily, token, name, country, region string, port int, ports string, publicPort *int) string {
 	var b strings.Builder
 	if osFamily == nodeprov.OSAlpine {
 		fmt.Fprintf(&b, "apk add --no-cache -q bash curl && curl -fsSL %s/scripts/install.sh -o /tmp/proxima-install.sh && bash /tmp/proxima-install.sh --server %s --token %s",
@@ -242,6 +256,9 @@ func (h *AdminNodeHandler) buildInstallCommand(osFamily nodeprov.OSFamily, token
 			h.panelURL, h.panelURL, token)
 	}
 	fmt.Fprintf(&b, " --port %d", port)
+	if publicPort != nil {
+		fmt.Fprintf(&b, " --public-port %d", *publicPort)
+	}
 	if ports != "" {
 		fmt.Fprintf(&b, " --ports %s", ports)
 	}
@@ -437,12 +454,13 @@ type nodeListItem struct {
 	OnlineDevices int `json:"online_devices"`
 	Capacity      int `json:"capacity"`
 
-	OSFamily           string `json:"os_family"`
-	Role               string `json:"role"`
-	PublishDirect      bool   `json:"publish_direct"`
-	MaxConcurrentConns int    `json:"max_concurrent_conns"`
-	FirewallPreset     string `json:"firewall_preset"`
-	FirewallPorts      string `json:"firewall_ports"`
+	OSFamily           string   `json:"os_family"`
+	Role               string   `json:"role"`
+	PublishDirect      bool     `json:"publish_direct"`
+	Tags               []string `json:"tags"`
+	MaxConcurrentConns int      `json:"max_concurrent_conns"`
+	FirewallPreset     string   `json:"firewall_preset"`
+	FirewallPorts      string   `json:"firewall_ports"`
 
 	// Per-language names keyed by language code, populated by GetNode only;
 	// the list endpoint omits them rather than joining for every row.
@@ -473,7 +491,7 @@ func (h *AdminNodeHandler) ListNodes(c *fiber.Ctx) error {
 			        last_seen, nodes.created_at, nodes.updated_at, last_ping_at, status_changed_at,
 		        xray_running, config_hash,
 		        shaping_ok, shaping_tiers, shaping_error, traffic_multiplier, shaping_mode,
-		        os_family, role, publish_direct, max_concurrent_conns, firewall_preset, firewall_ports,
+		        os_family, role, publish_direct, tags, max_concurrent_conns, firewall_preset, firewall_ports,
 		        ib.inbound_protocol, ib.inbound_port, ib.inbound_enabled`+
 			nodeEndpointSelection+`
 		 LEFT JOIN LATERAL (
@@ -502,7 +520,7 @@ func (h *AdminNodeHandler) ListNodes(c *fiber.Ctx) error {
 			&n.LastSeen, &n.CreatedAt, &n.UpdatedAt, &n.LastPingAt, &n.StatusChangedAt,
 			&n.XrayRunning, &n.ConfigHash,
 			&n.ShapingOK, &n.ShapingTiers, &n.ShapingError, &n.TrafficMultiplier, &n.ShapingMode,
-			&n.OSFamily, &n.Role, &n.PublishDirect, &n.MaxConcurrentConns, &n.FirewallPreset, &n.FirewallPorts,
+			&n.OSFamily, &n.Role, &n.PublishDirect, &n.Tags, &n.MaxConcurrentConns, &n.FirewallPreset, &n.FirewallPorts,
 			&n.InboundProtocol, &n.InboundPort, &n.InboundEnabled,
 		}
 		if err := rows.Scan(append(targets, n.scanTargets()...)...); err != nil {
@@ -608,7 +626,7 @@ func (h *AdminNodeHandler) GetNode(c *fiber.Ctx) error {
 			        last_seen, nodes.created_at, nodes.updated_at, last_ping_at, status_changed_at,
 		        xray_running, config_hash,
 		        shaping_ok, shaping_tiers, shaping_error, traffic_multiplier, shaping_mode,
-		        os_family, role, publish_direct, max_concurrent_conns, firewall_preset, firewall_ports`+
+		        os_family, role, publish_direct, tags, max_concurrent_conns, firewall_preset, firewall_ports`+
 			nodeEndpointSelection+` WHERE nodes.id = $1`,
 		id,
 	)
@@ -619,7 +637,7 @@ func (h *AdminNodeHandler) GetNode(c *fiber.Ctx) error {
 		&n.LastSeen, &n.CreatedAt, &n.UpdatedAt, &n.LastPingAt, &n.StatusChangedAt,
 		&n.XrayRunning, &n.ConfigHash,
 		&n.ShapingOK, &n.ShapingTiers, &n.ShapingError, &n.TrafficMultiplier, &n.ShapingMode,
-		&n.OSFamily, &n.Role, &n.PublishDirect, &n.MaxConcurrentConns, &n.FirewallPreset, &n.FirewallPorts,
+		&n.OSFamily, &n.Role, &n.PublishDirect, &n.Tags, &n.MaxConcurrentConns, &n.FirewallPreset, &n.FirewallPorts,
 	}
 	err := row.Scan(append(targets, n.scanTargets()...)...)
 	if err != nil {
@@ -945,14 +963,19 @@ func (h *AdminNodeHandler) UpdateXray(c *fiber.Ctx) error {
 }
 
 type updateNodeRequest struct {
-	Name               *string             `json:"name"`
-	Country            *string             `json:"country"`
-	Region             *string             `json:"region"`
-	PublicPort         *int                `json:"public_port"`
+	Name       *string `json:"name"`
+	Country    *string `json:"country"`
+	Region     *string `json:"region"`
+	PublicPort *int    `json:"public_port"`
+	// TierPort pins the listener and published port of speed-limited VLESS
+	// Reality endpoints for hosts that expose only a few external ports. Zero
+	// clears it, restoring the default PortBase+Mbps port.
+	TierPort           *int                `json:"tier_port"`
 	TrafficMultiplier  *float64            `json:"traffic_multiplier"`
 	OSFamily           *string             `json:"os_family"`
 	Role               *string             `json:"role"`
 	PublishDirect      *bool               `json:"publish_direct"`
+	Tags               *[]string           `json:"tags"`
 	MaxConcurrentConns *int                `json:"max_concurrent_conns"`
 	FirewallPreset     *string             `json:"firewall_preset"`
 	CustomPorts        []nodeprov.PortSpec `json:"custom_ports"`
@@ -1115,6 +1138,18 @@ func (h *AdminNodeHandler) UpdateNode(c *fiber.Ctx) error {
 		args = append(args, *req.PublicPort)
 		argIdx++
 	}
+	if req.TierPort != nil {
+		if *req.TierPort < 0 || *req.TierPort > 65535 {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "tier_port must be between 1 and 65535, or 0 to clear it"})
+		}
+		if *req.TierPort == 0 {
+			setClauses = append(setClauses, "tier_port = NULL")
+		} else {
+			setClauses = append(setClauses, fmt.Sprintf("tier_port = $%d", argIdx))
+			args = append(args, *req.TierPort)
+			argIdx++
+		}
+	}
 	if req.TrafficMultiplier != nil {
 		if *req.TrafficMultiplier <= 0 || *req.TrafficMultiplier > maxTrafficMultiplier {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -1143,6 +1178,17 @@ func (h *AdminNodeHandler) UpdateNode(c *fiber.Ctx) error {
 		}
 		setClauses = append(setClauses, fmt.Sprintf("max_concurrent_conns = $%d", argIdx))
 		args = append(args, *req.MaxConcurrentConns)
+		argIdx++
+	}
+	if req.Tags != nil {
+		tags, bad, ok := subscription.NormalizeNodeTags(*req.Tags)
+		if !ok {
+			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+				"error": fmt.Sprintf("invalid tag %q: use up to 16 tags of 1-32 lowercase letters, digits, '.', '-' or '_'", bad),
+			})
+		}
+		setClauses = append(setClauses, fmt.Sprintf("tags = $%d", argIdx))
+		args = append(args, tags)
 		argIdx++
 	}
 	if req.PublishDirect != nil {
@@ -1269,7 +1315,7 @@ func (h *AdminNodeHandler) UpdateNode(c *fiber.Ctx) error {
 	}
 
 	query := fmt.Sprintf(
-		"UPDATE nodes SET %s WHERE id = $%d RETURNING id, name, country, region, host(ip), port, public_port, status, xray_version, traffic_multiplier, os_family, max_concurrent_conns, firewall_preset, firewall_ports, created_at",
+		"UPDATE nodes SET %s WHERE id = $%d RETURNING id, name, country, region, host(ip), port, public_port, status, xray_version, traffic_multiplier, os_family, tags, max_concurrent_conns, firewall_preset, firewall_ports, created_at",
 		strings.Join(setClauses, ", "), argIdx,
 	)
 	args = append(args, id)
@@ -1288,6 +1334,7 @@ func (h *AdminNodeHandler) UpdateNode(c *fiber.Ctx) error {
 
 		TrafficMultiplier  float64   `json:"traffic_multiplier"`
 		OSFamily           string    `json:"os_family"`
+		Tags               []string  `json:"tags"`
 		MaxConcurrentConns int       `json:"max_concurrent_conns"`
 		FirewallPreset     string    `json:"firewall_preset"`
 		FirewallPorts      string    `json:"firewall_ports"`
@@ -1299,7 +1346,7 @@ func (h *AdminNodeHandler) UpdateNode(c *fiber.Ctx) error {
 	err = tx.QueryRow(ctx, query, args...).Scan(
 		&n.ID, &n.Name, &n.Country, &n.Region, &n.IP, &n.Port, &n.PublicPort,
 		&n.Status, &n.XrayVersion, &n.TrafficMultiplier,
-		&n.OSFamily, &n.MaxConcurrentConns, &n.FirewallPreset, &n.FirewallPorts,
+		&n.OSFamily, &n.Tags, &n.MaxConcurrentConns, &n.FirewallPreset, &n.FirewallPorts,
 		&n.CreatedAt,
 	)
 	if err != nil {

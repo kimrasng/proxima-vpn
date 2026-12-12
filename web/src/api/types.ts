@@ -201,6 +201,7 @@ export interface Node {
   os_family: string;
   role: NodeRole;
   publish_direct: boolean;
+  tags: string[];
   // 0 means no cap rather than "refuse everything".
   max_concurrent_conns: number;
   firewall_preset: string;
@@ -219,6 +220,168 @@ export interface Node {
 export type NodeOSFamily = 'debian' | 'rhel' | 'alpine';
 
 export type NodeRole = 'exit' | 'relay' | 'both';
+
+export type RoutingMember =
+  | { kind: 'group'; ref: string }
+  | { kind: 'builtin'; value: 'DIRECT' | 'REJECT' }
+  | { kind: 'tag'; tag: string }
+  | { kind: 'node'; node_id: string }
+  | { kind: 'all' };
+
+export interface NodeTagCount {
+  tag: string;
+  nodes: number;
+}
+
+export interface RuleSetCatalogEntry {
+  kind: 'geosite' | 'geoip';
+  name: string;
+  behavior: 'domain' | 'ipcidr';
+  size: number;
+  url: string;
+}
+
+export interface RuleSetContents {
+  behavior: string;
+  format: string;
+  count: number;
+  entries: string[];
+  truncated: boolean;
+}
+
+export interface ClashGeneralSettings {
+  mixed_port: number;
+  port: number;
+  socks_port: number;
+  allow_lan: boolean;
+  bind_address: string;
+  mode: 'rule' | 'global' | 'direct';
+  log_level: 'silent' | 'error' | 'warning' | 'info' | 'debug';
+  ipv6: boolean;
+  unified_delay: boolean;
+  tcp_concurrent: boolean;
+  find_process_mode: 'off' | 'strict' | 'always';
+  keep_alive_interval: number;
+  keep_alive_idle: number;
+  disable_keep_alive: boolean;
+  external_controller: string;
+  secret: string;
+  store_selected: boolean;
+  store_fake_ip: boolean;
+  geodata_mode: boolean;
+  geo_auto_update: boolean;
+  geo_update_interval: number;
+}
+
+export interface ClashDNSSettings {
+  enable: boolean;
+  listen: string;
+  ipv6: boolean;
+  prefer_h3: boolean;
+  use_hosts: boolean;
+  use_system_hosts: boolean;
+  cache_algorithm: '' | 'lru' | 'arc';
+  enhanced_mode: 'fake-ip' | 'redir-host' | 'normal';
+  fake_ip_range: string;
+  fake_ip_filter_mode: 'blacklist' | 'whitelist' | 'rule';
+  fake_ip_filter: string[] | null;
+  respect_rules: boolean;
+  default_nameserver: string[] | null;
+  nameserver: string[] | null;
+  fallback: string[] | null;
+  proxy_server_nameserver: string[] | null;
+  direct_nameserver: string[] | null;
+  direct_nameserver_follow_policy: boolean;
+  nameserver_policy: Record<string, string[]> | null;
+  fallback_filter: { geoip: boolean; geoip_code: string; ipcidr: string[] | null; domain: string[] | null };
+}
+
+export interface ClashSnifferSettings {
+  enable: boolean;
+  force_dns_mapping: boolean;
+  parse_pure_ip: boolean;
+  override_destination: boolean;
+  http_ports: string[] | null;
+  http_override_destination: boolean;
+  tls_ports: string[] | null;
+  quic_ports: string[] | null;
+  skip_domain: string[] | null;
+  force_domain: string[] | null;
+  skip_src_address: string[] | null;
+  skip_dst_address: string[] | null;
+}
+
+export interface ClashSettings {
+  general: ClashGeneralSettings;
+  dns: ClashDNSSettings;
+  sniffer: ClashSnifferSettings;
+  hosts: Record<string, string> | null;
+  extra_yaml: string;
+}
+
+export type RoutingGroupType = 'select' | 'url-test' | 'fallback';
+
+export interface RoutingGroup {
+  key: string;
+  name: string;
+  type: RoutingGroupType;
+  hidden: boolean;
+  url?: string;
+  interval?: number;
+  tolerance?: number;
+  members: RoutingMember[];
+}
+
+export interface RoutingProvider {
+  key: string;
+  type: 'http' | 'inline';
+  behavior: 'domain' | 'ipcidr' | 'classical';
+  format?: 'mrs' | 'yaml' | 'text';
+  url?: string;
+  interval?: number;
+  payload?: string[];
+}
+
+export type RoutingRuleType =
+  | 'RULE-SET'
+  | 'DOMAIN'
+  | 'DOMAIN-SUFFIX'
+  | 'DOMAIN-KEYWORD'
+  | 'IP-CIDR'
+  | 'IP-CIDR6'
+  | 'DST-PORT';
+
+export interface RoutingRule {
+  type: RoutingRuleType;
+  value: string;
+  target: string;
+  no_resolve?: boolean;
+}
+
+export interface RoutingProfile {
+  settings?: ClashSettings;
+  block_quic: boolean;
+  final: string;
+  groups: RoutingGroup[];
+  providers: RoutingProvider[];
+  rules: RoutingRule[];
+}
+
+export interface RoutingProfileResponse {
+  profile: RoutingProfile;
+  is_default: boolean;
+  updated_at: string | null;
+}
+
+export interface RoutingFieldError {
+  path: string;
+  message: string;
+}
+
+export interface RoutingValidationError {
+  error: string;
+  fields: RoutingFieldError[];
+}
 
 export type ChainTransport = 'tcp' | 'udp' | 'tcp_udp';
 
@@ -524,6 +687,7 @@ export interface UpdateNodeRequest {
   readonly reality_client_sni?: string;
   role?: NodeRole;
   publish_direct?: boolean;
+  tags?: string[];
   name?: string;
   country?: string;
   region?: string;
@@ -784,6 +948,8 @@ export interface OrderResponse {
   duration_days: number;
   price_cents: number;
   discount_cents?: number;
+  promotion_code?: string;
+  promotion_name?: string;
   status: OrderStatus;
   created_at: string;
   expires_at?: string;
@@ -820,9 +986,12 @@ export interface OrderReceipt {
   duration_days: number;
   price_cents: number;
   discount_cents: number;
+  promotion_code?: string;
+  promotion_name?: string;
   currency: string;
   provider: string;
   email: string;
+  created_at?: string;
   paid_at?: string;
   receipt_url?: string;
   note?: string;
@@ -831,6 +1000,7 @@ export interface OrderReceipt {
 }
 
 export type PromotionRejectReason =
+  | 'not_eligible'
   | 'not_found'
   | 'inactive'
   | 'outside_window'
@@ -839,7 +1009,10 @@ export type PromotionRejectReason =
   | 'not_first_purchase'
   | 'user_not_allowed'
   | 'overall_cap_reached'
-  | 'user_cap_reached';
+  | 'user_cap_reached'
+  | 'use_trial_redeem'
+  | 'card_required_unsupported'
+  | 'active_plan_exists';
 
 // The order is created either way; `promotion_rejected` only reports that the
 // code was ignored, so callers must still treat the response as a success.
@@ -1076,6 +1249,10 @@ export interface Announcement {
   id: string;
   title: string;
   content: string;
+  format?: string;
+  rendered_html?: string;
+  content_html?: string;
+  translations?: { language: string; title: string; content: string }[];
   image_url?: string | null;
   is_active: boolean;
   expires_at?: string | null;
@@ -1085,6 +1262,8 @@ export interface Announcement {
 export interface CreateAnnouncementRequest {
   title: string;
   content: string;
+  format?: string;
+  translations?: { language: string; title: string; content: string }[];
   image_url?: string | null;
   expires_at?: string | null;
 }
@@ -1092,6 +1271,8 @@ export interface CreateAnnouncementRequest {
 export interface UpdateAnnouncementRequest {
   title?: string;
   content?: string;
+  format?: string;
+  translations?: { language: string; title: string; content: string }[];
   image_url?: string | null;
   is_active?: boolean;
   expires_at?: string | null;
@@ -1234,4 +1415,124 @@ export interface PublicSubscriptionDomain {
   domain: string;
   display_order: number;
   is_default: boolean;
+}
+
+
+export type SupportStatus = "open" | "answered" | "closed";
+export type SupportPriority = "low" | "normal" | "high";
+export type LocalizedText = Partial<Record<"ko" | "en" | "zh", string>>;
+
+export interface SupportCategory {
+  id: string;
+  slug: string;
+  names: LocalizedText;
+  sort_order: number;
+  is_active: boolean;
+}
+
+export interface SupportFAQ {
+  id: string;
+  category_id: string;
+  questions: LocalizedText;
+  answers: LocalizedText;
+  sort_order: number;
+  is_active: boolean;
+}
+
+export interface SupportHelp {
+  categories: SupportCategory[];
+  faqs: SupportFAQ[];
+}
+
+export interface SupportTicket {
+  id: string;
+  category_id: string;
+  category_names: LocalizedText;
+  subject: string;
+  status: SupportStatus;
+  priority: SupportPriority;
+  unread: boolean;
+  created_at: string;
+  updated_at: string;
+  last_reply_at: string | null;
+}
+
+export interface AdminSupportTicket extends SupportTicket {
+  user_id: string;
+  user_email: string;
+  user_name: string;
+  assigned_admin_id: string | null;
+  assigned_admin_email: string | null;
+  assigned_admin_name: string | null;
+}
+
+export type AdminRole = "owner" | "admin";
+
+export interface AdminAccount {
+  id: string;
+  email: string;
+  name: string;
+  role: AdminRole;
+  is_active: boolean;
+  totp_enabled: boolean;
+  last_login_at: string | null;
+  password_changed_at: string | null;
+  created_at: string;
+  open_tickets: number;
+}
+
+export interface AdminDirectoryEntry {
+  id: string;
+  email: string;
+  name: string;
+}
+
+export interface SupportMessage {
+  id: string;
+  author_type: "user" | "admin";
+  author_label?: string;
+  body: string;
+  created_at: string;
+}
+
+export interface SupportThread<T extends SupportTicket = SupportTicket> {
+  ticket: T;
+  messages: SupportMessage[];
+}
+
+export interface CreateSupportTicketRequest {
+  category_id: string;
+  subject: string;
+  body: string;
+}
+
+export interface AdminSupportTicketList {
+  tickets: AdminSupportTicket[];
+  total: number;
+  page: number;
+  limit: number;
+}
+
+export interface AdminSupportSummary {
+  open: number;
+  answered: number;
+  closed: number;
+  unread: number;
+  mine: number;
+  unassigned: number;
+}
+
+export interface SupportCategoryInput {
+  slug?: string;
+  names?: LocalizedText;
+  sort_order?: number;
+  is_active?: boolean;
+}
+
+export interface SupportFAQInput {
+  category_id?: string;
+  questions?: LocalizedText;
+  answers?: LocalizedText;
+  sort_order?: number;
+  is_active?: boolean;
 }

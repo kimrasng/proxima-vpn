@@ -63,7 +63,7 @@ func TestConnectionHistoryHTTPConcurrentCASAndReplay(t *testing.T) {
 	close(gate)
 	a, b := <-results, <-results
 	// Then: exactly one compare-and-swap commits.
-	if !((a == 200 && b == 409) || (a == 409 && b == 200)) {
+	if min(a, b) != 200 || max(a, b) != 409 {
 		t.Fatalf("CAS statuses=%d,%d", a, b)
 	}
 	select {

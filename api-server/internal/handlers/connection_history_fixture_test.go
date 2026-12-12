@@ -60,7 +60,7 @@ func historyFixtureWithProtocol(t *testing.T, protocol string) *historyHTTPFixtu
 	}
 	name := "history_s_" + strings.ReplaceAll(string(historyUUID(t)), "-", "")
 	if _, err = admin.Exec(ctx, `CREATE DATABASE `+pgx.Identifier{name}.Sanitize()); err != nil {
-		admin.Close(ctx)
+		_ = admin.Close(ctx)
 		t.Fatal(err)
 	}
 	cfg, err := pgxpool.ParseConfig(dsn)

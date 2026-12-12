@@ -22,7 +22,7 @@ func wgProducerDial(t *testing.T, w *WireGuardObserver) (net.Conn, *bufio.Reader
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { c.Close() })
+	t.Cleanup(func() { _ = c.Close() })
 	if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}

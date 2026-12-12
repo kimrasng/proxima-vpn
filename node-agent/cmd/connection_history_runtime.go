@@ -31,7 +31,7 @@ func installHistoryRuntimeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			defer os.Remove(staged)
+			defer func() { _ = os.Remove(staged) }()
 			if current, err := os.ReadFile(destination); err == nil {
 				if err := os.WriteFile(destination+".prev", current, 0o755); err != nil {
 					return fmt.Errorf("back up runtime: %w", err)
@@ -42,7 +42,7 @@ func installHistoryRuntimeCmd() *cobra.Command {
 			if err := os.Rename(staged, destination); err != nil {
 				return fmt.Errorf("install runtime: %w", err)
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Installed verified %s history runtime\n", runtime)
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Installed verified %s history runtime\n", runtime)
 			return nil
 		},
 	}

@@ -16,4 +16,8 @@ type NodeInfo struct {
 	WGPeerPublicKey  string
 	WGAddress        string
 	WGDNS            string
+	// NodeID and Tags identify the exit node a proxy belongs to, so routing
+	// groups can take a specific node or every node carrying a tag.
+	NodeID string
+	Tags   []string
 }

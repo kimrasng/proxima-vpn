@@ -117,7 +117,10 @@ func wgEcho(t *testing.T, network, address string) string {
 			if err != nil {
 				return
 			}
-			go func() { defer c.Close(); io.Copy(c, c) }()
+			go func() {
+				defer func() { _ = c.Close() }()
+				_, _ = io.Copy(c, c)
+			}()
 		}
 	}()
 	t.Cleanup(func() {

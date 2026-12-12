@@ -1,4 +1,4 @@
-import { del, get, getText, post, put, patch, setClientTokenType } from './client';
+import { get, getText, post, put, patch, del, setClientTokenType } from './client';
 import type {
   UserProfile,
   UpdateProfileRequest,
@@ -20,6 +20,11 @@ import type {
   RedeemResetTicketResult,
   ConnectionOptions,
   Device,
+  SupportHelp,
+  SupportTicket,
+  SupportThread,
+  SupportMessage,
+  CreateSupportTicketRequest,
 } from './types';
 
 function applyUserClient() {
@@ -76,14 +81,18 @@ export function getWireGuardProfile(deviceId: string, routeId: string): Promise<
   return getText(`/api/v1/user/devices/${encodeURIComponent(deviceId)}/wireguard?route_id=${encodeURIComponent(routeId)}`);
 }
 
-export function listResetTickets(): Promise<ResetTicket[]> {
+// A malformed body must not reach components that map over the list: the
+// reset-ticket card renders on the dashboard, and a throw there blanks it.
+export async function listResetTickets(): Promise<ResetTicket[]> {
   applyUserClient();
-  return get<ResetTicket[]>('/api/v1/user/reset-tickets');
+  const response = await get<unknown>('/api/v1/user/reset-tickets');
+  return Array.isArray(response) ? (response as ResetTicket[]) : [];
 }
 
-export function listResetTicketHistory(): Promise<UserResetTicket[]> {
+export async function listResetTicketHistory(): Promise<UserResetTicket[]> {
   applyUserClient();
-  return get<UserResetTicket[]>('/api/v1/user/reset-tickets/history');
+  const response = await get<unknown>('/api/v1/user/reset-tickets/history');
+  return Array.isArray(response) ? (response as UserResetTicket[]) : [];
 }
 
 export function redeemResetTicket(id: string): Promise<RedeemResetTicketResult> {
@@ -107,9 +116,10 @@ export function listAvailableNodes(): Promise<AvailableNode[]> {
   return get<AvailableNode[]>('/api/v1/user/nodes');
 }
 
-export function listAnnouncements(): Promise<Announcement[]> {
+export function listAnnouncements(lang?: string): Promise<Announcement[]> {
   applyUserClient();
-  return get<Announcement[]>('/api/v1/user/announcements');
+  const query = lang ? `?lang=${encodeURIComponent(lang.split("-")[0] ?? lang)}` : '';
+  return get<Announcement[]>(`/api/v1/user/announcements${query}`);
 }
 
 // The endpoint answers with a bare order, or wraps it alongside the reason a
@@ -125,6 +135,11 @@ export function applyPromotionToOrder(orderId: string, code: string): Promise<Or
   return patch<OrderResponse>(`/api/v1/user/orders/${orderId}/promotion`, {
     promotion_code: code,
   });
+}
+
+export function removePromotionFromOrder(orderId: string): Promise<OrderResponse> {
+  applyUserClient();
+  return del<OrderResponse>(`/api/v1/user/orders/${orderId}/promotion`);
 }
 
 export function listMyOrders(): Promise<OrderResponse[]> {
@@ -188,4 +203,35 @@ export async function listPublicSubscriptionDomains(): Promise<PublicSubscriptio
     ) return [];
     return [{ id: row.id, domain: row.domain, display_order: row.display_order, is_default: row.is_default }];
   });
+}
+
+export function getSupportHelp(query = ''): Promise<SupportHelp> {
+  applyUserClient();
+  const suffix = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
+  return get<SupportHelp>(`/api/v1/user/support/faq${suffix}`);
+}
+
+export function listSupportTickets(): Promise<SupportTicket[]> {
+  applyUserClient();
+  return get<SupportTicket[]>('/api/v1/user/support/tickets');
+}
+
+export function createSupportTicket(req: CreateSupportTicketRequest): Promise<{ id: string }> {
+  applyUserClient();
+  return post<{ id: string }>('/api/v1/user/support/tickets', req);
+}
+
+export function getSupportTicket(id: string): Promise<SupportThread> {
+  applyUserClient();
+  return get<SupportThread>(`/api/v1/user/support/tickets/${id}`);
+}
+
+export function postSupportMessage(id: string, body: string): Promise<SupportMessage> {
+  applyUserClient();
+  return post<SupportMessage>(`/api/v1/user/support/tickets/${id}/messages`, { body });
+}
+
+export function closeSupportTicket(id: string): Promise<void> {
+  applyUserClient();
+  return post<void>(`/api/v1/user/support/tickets/${id}/close`, {});
 }

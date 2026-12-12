@@ -14,7 +14,7 @@
     }
   ],
   "overlay_manifest": "sources.sha256",
-  "shared_source_manifest_sha256": "461f84804f7015f756b9cf5cf4a14214bb75cca805d6baa3b5d2db775da6a585",
+  "shared_source_manifest_sha256": "634820f9611202eb4aa80399351318a5e6ebdc7ff2e553b0b38e1e65158fcbc4",
   "shared_module": "github.com/proximavpn/proxima-vpn/pkg",
   "runtime_build": "hysteria2-ca8fbd874fd6-history-v1",
   "build_flags": [

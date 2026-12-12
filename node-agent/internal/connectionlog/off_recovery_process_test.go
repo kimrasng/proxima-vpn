@@ -150,7 +150,7 @@ func startOFFRecoveryProcess(t *testing.T, ctx context.Context, dir, socket stri
 			}
 			<-done
 		}
-		input.Close()
+		_ = input.Close()
 		t.Logf("CLEANUP agent pid=%d joined", cmd.Process.Pid)
 	})
 	return p

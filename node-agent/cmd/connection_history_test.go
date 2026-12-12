@@ -26,7 +26,7 @@ func TestConnectionHistoryPreservesRuntimeAcrossSupplierReplacement(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	var mu sync.Mutex
 	policy := client.ConnectionHistoryConfig{SchemaVersion: 1, Bindings: []nodeprov.HistoryBinding{}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,7 +37,7 @@ func TestConnectionHistoryPreservesRuntimeAcrossSupplierReplacement(t *testing.T
 		if r.Method == http.MethodGet {
 			mu.Lock()
 			defer mu.Unlock()
-			json.NewEncoder(w).Encode(policy)
+			_ = json.NewEncoder(w).Encode(policy)
 			return
 		}
 		var batch client.ConnectionHistoryBatch
@@ -46,7 +46,7 @@ func TestConnectionHistoryPreservesRuntimeAcrossSupplierReplacement(t *testing.T
 			w.WriteHeader(400)
 			return
 		}
-		json.NewEncoder(w).Encode(client.ConnectionHistoryACK{BatchID: batch.BatchID, PayloadSHA256: batch.PayloadSHA256, Status: "committed"})
+		_ = json.NewEncoder(w).Encode(client.ConnectionHistoryACK{BatchID: batch.BatchID, PayloadSHA256: batch.PayloadSHA256, Status: "committed"})
 	}))
 	defer server.Close()
 	api := client.NewAPIClient(&config.AgentConfig{ServerURL: server.URL, NodeID: "node", APIKey: "test-key"})

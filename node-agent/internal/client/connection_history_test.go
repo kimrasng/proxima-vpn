@@ -22,7 +22,7 @@ func TestConnectionHistoryConfig_RejectsMalformedWireObjects(t *testing.T) {
 		t.Run(body, func(t *testing.T) {
 			// Given a real HTTP response with malformed desired policy.
 			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				fmt.Fprint(w, body)
+				_, _ = fmt.Fprint(w, body)
 			}))
 			defer s.Close()
 			c := &APIClient{serverURL: s.URL, nodeID: "node", apiKey: "private", httpClient: s.Client()}
@@ -41,7 +41,7 @@ func TestConnectionHistory_RefusesRedirectWithoutForwardingNodeCredential(t *tes
 	var leaked atomic.Bool
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		leaked.Store(true)
-		json.NewEncoder(w).Encode(ConnectionHistoryConfig{SchemaVersion: 1})
+		_ = json.NewEncoder(w).Encode(ConnectionHistoryConfig{SchemaVersion: 1})
 	}))
 	defer target.Close()
 	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

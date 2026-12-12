@@ -16,6 +16,9 @@ func TestDetectClientFormat(t *testing.T) {
 	for _, tc := range []struct {
 		ua, accept, want string
 	}{
+		{"Proxima-iOS/1.2.3 (iOS 18.2)", "", formatProximaIOS},
+		{"Proxima-Android/1.2.3 (Android 15)", "", formatProximaAndroid},
+		{"Proxima-iOS-extra/1.2.3", "", formatV2ray},
 		// Meta-based Clash apps must win over the generic Clash rule.
 		{"clash-verge/v2.0.3", "", formatClashMeta},
 		{"Clash-Verge/v1.7.7", "", formatClashMeta},
@@ -144,7 +147,7 @@ func TestSetSubscriptionHeadersReflectsEachPlan(t *testing.T) {
 			if got := resp.Header.Get("Profile-Update-Interval"); got != plan.wantInterval {
 				t.Errorf("Profile-Update-Interval = %q, want %q", got, plan.wantInterval)
 			}
-			if got := resp.Header.Get("Content-Disposition"); got != `attachment; filename=Proxima.yaml; filename*=UTF-8''Proxima.yaml` {
+			if got := resp.Header.Get("Content-Disposition"); got != `attachment; filename=Proxima; filename*=UTF-8''Proxima` {
 				t.Errorf("Content-Disposition = %q", got)
 			}
 		})
@@ -176,7 +179,7 @@ func TestSetSubscriptionHeaders(t *testing.T) {
 	if decoded, err := base64.StdEncoding.DecodeString(title); err != nil || string(decoded) != "Proxima VPN" {
 		t.Errorf("Profile-Title = %q", h.Get("Profile-Title"))
 	}
-	if got := h.Get("Content-Disposition"); got != `attachment; filename=Proxima.yaml; filename*=UTF-8''Proxima.yaml` {
+	if got := h.Get("Content-Disposition"); got != `attachment; filename=Proxima; filename*=UTF-8''Proxima` {
 		t.Errorf("Content-Disposition = %q", got)
 	}
 	if got := h.Get("Support-Url"); got != "https://example.test/help" {

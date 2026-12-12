@@ -24,7 +24,6 @@ import (
 	"github.com/proximavpn/proxima-vpn/api-server/internal/handlers"
 	"github.com/proximavpn/proxima-vpn/api-server/internal/services"
 	"github.com/proximavpn/proxima-vpn/pkg/crypto"
-	"github.com/proximavpn/proxima-vpn/pkg/nodeprov"
 )
 
 // This opt-in Linux proof uses production API/agent executables, actual patched
@@ -75,7 +74,7 @@ func TestSingboxHysteriaRealAgentLifecycle(t *testing.T) {
 		if _, err := admin.Exec(context.Background(), "DROP DATABASE "+pgx.Identifier{dbName}.Sanitize()); err != nil {
 			t.Error(err)
 		}
-		admin.Close(context.Background())
+		_ = admin.Close(context.Background())
 		t.Logf("CLEANUP database=%s dropped", dbName)
 	})
 	if err := database.Migrate(ctx, pool); err != nil {
@@ -267,22 +266,24 @@ func TestSingboxHysteriaRealAgentLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer echo.Close()
+	defer func() { _ = echo.Close() }()
 	echoDone := make(chan struct{})
 	go func() {
 		defer close(echoDone)
 		conn, err := echo.Accept()
 		if err == nil {
-			defer conn.Close()
-			io.Copy(conn, conn)
+			defer func() { _ = conn.Close() }()
+			_, _ = io.Copy(conn, conn)
 		}
 	}()
 	conn := historyLiveSOCKS(t, "169.254.219.2:20801", echo.Addr().String())
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	payload := func(label string) {
 		t.Helper()
 		data := []byte(label)
-		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := conn.Write(data); err != nil {
 			t.Fatal(err)
 		}
@@ -290,7 +291,9 @@ func TestSingboxHysteriaRealAgentLifecycle(t *testing.T) {
 		if _, err := io.ReadFull(conn, got); err != nil || !bytes.Equal(got, data) {
 			t.Fatalf("payload %s: %v", label, err)
 		}
-		conn.SetDeadline(time.Time{})
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	payload("before-enable")
 	toggle := func(enabled bool, state string) map[string]any {
@@ -329,7 +332,9 @@ func TestSingboxHysteriaRealAgentLifecycle(t *testing.T) {
 	}
 	payload("second-epoch")
 	beforeEnd := api.mark()
-	conn.Close()
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
 	<-echoDone
 	for {
 		beforeEnd = api.wait(t, ctx, beforeEnd, "POST | "+nodePath+"/connection-history")
@@ -374,9 +379,7 @@ func TestSingboxHysteriaRealAgentLifecycle(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT traffic_used FROM users WHERE id=$1`, user).Scan(&used); err != nil || used != 713 {
 		t.Fatalf("billing changed: %d %v", used, err)
 	}
-	var rev nodeprov.HistoryU64
-	rev = historyConfig.Revision
-	t.Logf("LIVE_CONNECTED_PASS agent_pid=%d final_binding_revision=%s quota=%d", agent.cmd.Process.Pid, rev.String(), used)
+	t.Logf("LIVE_CONNECTED_PASS agent_pid=%d final_binding_revision=%s quota=%d", agent.cmd.Process.Pid, historyConfig.Revision.String(), used)
 	if handoff := os.Getenv("HISTORY_LIVE_UI_HANDOFF"); handoff != "" {
 		execSQL(`INSERT INTO devices(id,user_id,name,xray_uuid) VALUES($1,$2,'Live client',$3)`, device, user, credential)
 		historyLiveJSON(t, base, "GET", nodePath+"/connection-history/config", "", nodeKey, nil, 200, &historyConfig)

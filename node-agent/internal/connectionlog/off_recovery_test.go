@@ -68,7 +68,9 @@ func TestOFFRecovery_QueuedLossKeepsActiveRevisionAndClosedBound(t *testing.T) {
 	o := openTestOutbox(t)
 	h, boundary := offRecoveryCheckpoint(t, o)
 	// When recovery discovers a real disk loss, OFF must not hide it.
-	o.noteLoss(h.ProducerID, o.disk.Sources[h.ProducerID], "disk_error")
+	if err := o.noteLoss(h.ProducerID, o.disk.Sources[h.ProducerID], "disk_error"); err != nil {
+		t.Fatal(err)
+	}
 	must(t, o.saveState())
 	must(t, o.flushLosses())
 	// Then the gap belongs to the enabled revision and stops at the OFF barrier.

@@ -59,3 +59,13 @@ scripts/e2e_test.sh
 /web/playwright-report/
 /web/blob-report/
 /web/e2e/.auth/
+
+# Built Go binaries
+tools/release-publisher/release-publisher
+tools/server-updater/proxima-updater
+
+# Local design drafts (senpi)
+.senpi/
+
+__pycache__/
+*.pyc

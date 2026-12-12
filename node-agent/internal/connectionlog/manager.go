@@ -163,7 +163,7 @@ func (m *Manager) Run(ctx context.Context) error {
 	m.mu.Unlock()
 	defer func() { m.mu.Lock(); m.running = false; m.mu.Unlock() }()
 	// A config outage never prevents resume or old-epoch upload.
-	m.Poll(ctx)
+	_ = m.Poll(ctx)
 	var wg sync.WaitGroup
 	for _, w := range m.workers {
 		wg.Add(1)
@@ -189,7 +189,7 @@ func (m *Manager) Run(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case <-upload:
-				m.UploadOnce(ctx)
+				_ = m.UploadOnce(ctx)
 			}
 		}
 	}()
@@ -209,7 +209,7 @@ func (m *Manager) Run(ctx context.Context) error {
 			if !ok {
 				return fmt.Errorf("history tick subscription closed")
 			}
-			m.Poll(ctx)
+			_ = m.Poll(ctx)
 			select {
 			case upload <- struct{}{}:
 			default:

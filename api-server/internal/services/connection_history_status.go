@@ -29,7 +29,7 @@ func (s *ConnectionHistoryService) RecordStatus(ctx context.Context, node string
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	if err = ensureHistoryControl(ctx, tx, node); err != nil {
 		return err
 	}
@@ -142,7 +142,7 @@ func (s *ConnectionHistoryService) ReadControl(ctx context.Context, node string)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	var retained bool
 	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM connection_log_controls WHERE node_origin=$1)`, node).Scan(&retained); err != nil {
 		return nil, err

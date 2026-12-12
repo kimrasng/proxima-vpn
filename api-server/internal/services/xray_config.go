@@ -148,13 +148,14 @@ type xrayLog struct {
 }
 
 type xrayConfig struct {
-	Log       xrayLog        `json:"log"`
-	Stats     struct{}       `json:"stats"`
-	API       xrayAPI        `json:"api"`
-	Policy    xrayPolicy     `json:"policy"`
-	Inbounds  []xrayInbound  `json:"inbounds"`
-	Outbounds []xrayOutbound `json:"outbounds"`
-	Routing   xrayRouting    `json:"routing"`
+	Log         xrayLog          `json:"log"`
+	Stats       struct{}         `json:"stats"`
+	API         xrayAPI          `json:"api"`
+	Policy      xrayPolicy       `json:"policy"`
+	Inbounds    []xrayInbound    `json:"inbounds"`
+	Outbounds   []xrayOutbound   `json:"outbounds"`
+	Routing     xrayRouting      `json:"routing"`
+	DeviceRates map[string]int64 `json:"proxima_device_rates,omitempty"`
 }
 
 type inboundRow struct {
@@ -291,10 +292,11 @@ func (s *XrayConfigService) generate(ctx context.Context, nodeID string) ([]byte
 	var tlsCertFile, tlsKeyFile *string
 	var ssPassword *string
 	var nodePort int
+	var tierPort *int
 	err := s.db.QueryRow(ctx,
-		`SELECT port, reality_private_key, reality_short_id, tls_cert_file, tls_key_file, ss_password FROM nodes WHERE id = $1`,
+		`SELECT port, tier_port, reality_private_key, reality_short_id, tls_cert_file, tls_key_file, ss_password FROM nodes WHERE id = $1`,
 		nodeID,
-	).Scan(&nodePort, &realityPrivateKey, &realityShortID, &tlsCertFile, &tlsKeyFile, &ssPassword)
+	).Scan(&nodePort, &tierPort, &realityPrivateKey, &realityShortID, &tlsCertFile, &tlsKeyFile, &ssPassword)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetch node details: %w", err)
 	}
@@ -349,6 +351,7 @@ func (s *XrayConfigService) generate(ctx context.Context, nodeID string) ([]byte
 	var vmessClients []xrayClient
 	var trojanClients []xrayTrojanClient
 	tierVless := map[int][]xrayClient{}
+	deviceRates := map[string]int64{}
 	policyLevels := map[string]xrayPolicyLevel{
 		"0": {StatsUserUplink: true, StatsUserDownlink: true, StatsUserOnline: true},
 	}
@@ -369,9 +372,11 @@ func (s *XrayConfigService) generate(ctx context.Context, nodeID string) ([]byte
 		}
 		vlessClients = append(vlessClients, client)
 		if speedLimit != nil && *speedLimit > 0 {
+			deviceRates[uuid] = *speedLimit
 			addCompatibilityTierClient(tierVless, *speedLimit, client)
 			continue
 		}
+		deviceRates[uuid] = 0
 
 		vmessClients = append(vmessClients, xrayClient{
 			ID:    uuid,
@@ -446,7 +451,7 @@ func (s *XrayConfigService) generate(ctx context.Context, nodeID string) ([]byte
 	sort.Ints(tierMbps)
 	for _, mbps := range tierMbps {
 		tier := s.buildTierVlessInbound(
-			speedtier.VlessPort(nodePort, mbps),
+			speedtier.TierPort(nodePort, tierPort, mbps),
 			speedtier.Tag(mbps),
 			tierVless[mbps],
 			realityPrivateKey, realityShortID, tierDest, tierServerNames,
@@ -474,7 +479,8 @@ func (s *XrayConfigService) generate(ctx context.Context, nodeID string) ([]byte
 				StatsInboundDownlink: true,
 			},
 		},
-		Inbounds: inbounds,
+		Inbounds:    inbounds,
+		DeviceRates: deviceRates,
 	}
 
 	out, err := json.Marshal(cfg)

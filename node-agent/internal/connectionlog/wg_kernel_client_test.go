@@ -79,7 +79,7 @@ func TestWGKernelClient(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				r.Port = c.LocalAddr().(*net.UDPAddr).Port
 				if err := c.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 					return err
@@ -100,7 +100,7 @@ func TestWGKernelClient(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				defer reply.Close()
+				defer func() { _ = reply.Close() }()
 				if err := reply.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 					return err
 				}
@@ -108,7 +108,7 @@ func TestWGKernelClient(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				defer unix.Close(fd)
+				defer func() { _ = unix.Close(fd) }()
 				for _, b := range q.Packets {
 					if err := unix.Sendto(fd, b, 0, &unix.SockaddrInet4{Addr: [4]byte{10, 88, 0, 1}}); err != nil {
 						return err
@@ -127,7 +127,7 @@ func TestWGKernelClient(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				defer c.Close()
+				defer func() { _ = c.Close() }()
 				payload := make([]byte, 1400)
 				for i := 0; i < 4096; i++ {
 					if _, err := c.Write(payload); err != nil {

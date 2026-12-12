@@ -94,11 +94,11 @@ func historyLiveBrowserHandoff(t *testing.T, ctx context.Context, pool *pgxpool.
 	}
 	echoServer := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Connection", "close")
-		io.WriteString(w, "browser-history-proof\n")
+		_, _ = io.WriteString(w, "browser-history-proof\n")
 	})}
 	echoDone := make(chan error, 1)
 	go func() { echoDone <- echoServer.Serve(echoListener) }()
-	defer func() { echoServer.Close(); <-echoDone }()
+	defer func() { _ = echoServer.Close(); <-echoDone }()
 
 	releasePath := filepath.Join(dir, "browser-release.sock")
 	releaseListener, err := net.Listen("unix", releasePath)
@@ -117,7 +117,7 @@ func historyLiveBrowserHandoff(t *testing.T, ctx context.Context, pool *pgxpool.
 	})}
 	releaseDone := make(chan error, 1)
 	go func() { releaseDone <- releaseServer.Serve(releaseListener) }()
-	defer func() { releaseServer.Close(); <-releaseDone }()
+	defer func() { _ = releaseServer.Close(); <-releaseDone }()
 
 	historyLiveWrite(t, handoff, map[string]any{
 		"api_guest_url": base, "admin_token": token, "node_a": nodeA, "node_b": nodeB,

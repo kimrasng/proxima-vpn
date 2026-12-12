@@ -214,13 +214,17 @@ func overflowHTTPRequest(t *testing.T, f *historyHTTPFixture) func(string, strin
 		if err := f.app.ShutdownWithTimeout(5 * time.Second); err != nil {
 			t.Error(err)
 		}
+		// The test context is canceled before cleanup starts. Give the listener
+		// goroutine its own deadline so cancellation cannot win this check.
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
 		select {
 		case err := <-stopped:
 			if err != nil {
 				t.Error(err)
 			}
-		case <-ctx.Done():
-			t.Error(ctx.Err())
+		case <-timer.C:
+			t.Error("HTTP listener did not stop after shutdown")
 		}
 		t.Logf("CLEANUP HTTP listener=%s closed", listener.Addr())
 	})

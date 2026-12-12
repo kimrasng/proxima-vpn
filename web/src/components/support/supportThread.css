@@ -1,0 +1,101 @@
+.support-thread {
+  display: grid;
+  gap: 12px;
+}
+
+.support-thread__item {
+  display: grid;
+  gap: 4px;
+  max-width: min(100%, 640px);
+}
+
+.support-thread__item--mine {
+  justify-self: end;
+}
+
+.support-thread__meta {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  font-size: 12px;
+  color: var(--color-text-body-secondary, #5f6b7a);
+}
+
+.support-thread__item--mine .support-thread__meta {
+  justify-content: flex-end;
+}
+
+.support-thread__bubble {
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--color-border-divider-default, #e9ebed);
+  background: var(--color-background-container-content, #fff);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.support-thread__item--mine .support-thread__bubble {
+  background: var(--color-background-button-primary-default, #006ce0);
+  border-color: transparent;
+  color: var(--color-text-button-inverted-default, #fff);
+}
+
+.support-thread__composer {
+  display: grid;
+  gap: 8px;
+}
+
+.support-ticket-back {
+  margin-inline-start: -4px;
+}
+
+.support-ticket-title {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.support-ticket-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.support-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.support-pill::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.support-pill--open {
+  color: var(--color-text-status-info, #006ce0);
+  background: color-mix(in srgb, var(--color-text-status-info, #006ce0) 12%, transparent);
+}
+
+.support-pill--answered {
+  color: var(--color-text-status-success, #00802f);
+  background: color-mix(in srgb, var(--color-text-status-success, #00802f) 12%, transparent);
+}
+
+.support-pill--closed {
+  color: var(--color-text-status-inactive, #5f6b7a);
+  background: color-mix(in srgb, var(--color-text-status-inactive, #5f6b7a) 14%, transparent);
+}
