@@ -2,10 +2,13 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/proximavpn/proxima-vpn/pkg/crypto"
 )
@@ -36,7 +39,8 @@ func NewUserDeviceHandler(db *pgxpool.Pool) *UserDeviceHandler {
 }
 
 type createDeviceRequest struct {
-	Name string `json:"name"`
+	Name          string `json:"name"`
+	WireGuardOnly bool   `json:"wireguard_only,omitempty"`
 }
 
 type deviceResponse struct {
@@ -45,13 +49,14 @@ type deviceResponse struct {
 	XrayUUID        string    `json:"xray_uuid"`
 	WGPublicKey     string    `json:"wg_public_key,omitempty"`
 	WGAddress       string    `json:"wg_address,omitempty"`
+	WireGuardOnly   bool      `json:"wireguard_only,omitempty"`
 	SubscriptionURL string    `json:"subscription_url,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 }
 
 // Create handles POST /api/v1/user/devices.
 // @Summary Create device
-// @Description Registers a new device for the authenticated user
+// @Description Registers a new device for the authenticated user. A WireGuard-only device is independent of the account subscription and requires an unlimited plan.
 // @Tags user-portal
 // @Accept json
 // @Produce json
@@ -72,44 +77,50 @@ func (h *UserDeviceHandler) Create(c *fiber.Ctx) error {
 		})
 	}
 
-	if req.Name == "" {
+	if strings.TrimSpace(req.Name) == "" {
 		req.Name = "Device"
 	}
+	if req.WireGuardOnly && len(req.Name) > 100 {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "device name is too long"})
+	}
 
-	var userStatus string
-	err := h.db.QueryRow(
-		context.Background(),
-		`SELECT status FROM users WHERE id = $1`,
-		userID,
-	).Scan(&userStatus)
+	ctx := c.UserContext()
+	tx, err := h.db.Begin(ctx)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "internal server error",
 		})
 	}
-	if userStatus != "active" {
+	defer func() { _ = tx.Rollback(ctx) }()
+	var user subscriptionUser
+	var maxDevices int
+	err = tx.QueryRow(ctx, `SELECT COALESCE(u.plan_id::text, ''), u.is_active, u.status, u.traffic_used,
+		p.traffic_limit, p.speed_limit, u.plan_expires_at, COALESCE(p.max_devices, 0)
+		FROM users u LEFT JOIN plans p ON p.id = u.plan_id WHERE u.id = $1 FOR UPDATE OF u`, userID).Scan(
+		&user.PlanID, &user.IsActive, &user.Status, &user.TrafficUsed, &user.TrafficLimit, &user.SpeedLimit, &user.PlanExpiresAt, &maxDevices)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "internal server error"})
+	}
+	if user.Status != "active" || user.PlanID == "" {
 		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
 			"error": "active plan required to add devices",
 		})
 	}
-
-	var deviceCount, maxDevices int
-	err = h.db.QueryRow(
-		context.Background(),
-		`SELECT COUNT(*) FROM devices WHERE user_id = $1 AND retired_at IS NULL`,
-		userID,
-	).Scan(&deviceCount)
-	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": "internal server error",
-		})
+	if req.WireGuardOnly {
+		if status, message := subscriptionEligibility(user); status != 0 {
+			return c.Status(status).JSON(fiber.Map{"error": message})
+		}
+		if !auxiliaryPlanEligible(user) {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "wireguard profiles require a plan without speed or traffic limits"})
+		}
 	}
 
-	err = h.db.QueryRow(
-		context.Background(),
-		`SELECT p.max_devices FROM plans p JOIN users u ON u.plan_id = p.id WHERE u.id = $1`,
-		userID,
-	).Scan(&maxDevices)
+	var deviceCount int
+	err = tx.QueryRow(
+		ctx,
+		`SELECT COUNT(*) FROM devices WHERE user_id = $1 AND retired_at IS NULL AND wireguard_only = $2`,
+		userID, req.WireGuardOnly,
+	).Scan(&deviceCount)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "internal server error",
@@ -132,7 +143,7 @@ func (h *UserDeviceHandler) Create(c *fiber.Ctx) error {
 	}
 
 	var wgIPIndex int64
-	if err := h.db.QueryRow(context.Background(), `SELECT nextval('wg_ip_seq')`).Scan(&wgIPIndex); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT nextval('wg_ip_seq')`).Scan(&wgIPIndex); err != nil || wgIPIndex > 254*256 {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "internal server error",
 		})
@@ -140,17 +151,20 @@ func (h *UserDeviceHandler) Create(c *fiber.Ctx) error {
 	wgAddress := wgAddressForIndex(wgIPIndex)
 
 	var resp deviceResponse
-	err = h.db.QueryRow(
-		context.Background(),
-		`INSERT INTO devices (user_id, name, xray_uuid, wg_private_key, wg_public_key, wg_address)
-		 VALUES ($1, $2, $3, $4, $5, $6)
-		 RETURNING id, name, xray_uuid, wg_public_key, wg_address, created_at`,
-		userID, req.Name, xrayUUID, wgPrivateKey, wgPublicKey, wgAddress,
-	).Scan(&resp.ID, &resp.Name, &resp.XrayUUID, &resp.WGPublicKey, &resp.WGAddress, &resp.CreatedAt)
+	err = tx.QueryRow(
+		ctx,
+		`INSERT INTO devices (user_id, name, xray_uuid, wg_private_key, wg_public_key, wg_address, wireguard_only)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		 RETURNING id, name, xray_uuid, wg_public_key, wg_address, wireguard_only, created_at`,
+		userID, req.Name, xrayUUID, wgPrivateKey, wgPublicKey, wgAddress, req.WireGuardOnly,
+	).Scan(&resp.ID, &resp.Name, &resp.XrayUUID, &resp.WGPublicKey, &resp.WGAddress, &resp.WireGuardOnly, &resp.CreatedAt)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "internal server error",
 		})
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "internal server error"})
 	}
 
 	return c.Status(fiber.StatusCreated).JSON(resp)
@@ -182,7 +196,7 @@ func (h *UserDeviceHandler) List(c *fiber.Ctx) error {
 
 	rows, err := h.db.Query(
 		context.Background(),
-		`SELECT id, name, xray_uuid, COALESCE(wg_public_key, ''), COALESCE(wg_address, ''), created_at
+		`SELECT id, name, xray_uuid, COALESCE(wg_public_key, ''), COALESCE(wg_address, ''), wireguard_only, created_at
 		 FROM devices WHERE user_id = $1 AND retired_at IS NULL ORDER BY created_at`,
 		userID,
 	)
@@ -196,15 +210,18 @@ func (h *UserDeviceHandler) List(c *fiber.Ctx) error {
 	var results []deviceResponse
 	for rows.Next() {
 		var d deviceResponse
-		if err := rows.Scan(&d.ID, &d.Name, &d.XrayUUID, &d.WGPublicKey, &d.WGAddress, &d.CreatedAt); err != nil {
+		if err := rows.Scan(&d.ID, &d.Name, &d.XrayUUID, &d.WGPublicKey, &d.WGAddress, &d.WireGuardOnly, &d.CreatedAt); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 				"error": "internal server error",
 			})
 		}
-		if subToken != "" {
+		if subToken != "" && !d.WireGuardOnly {
 			d.SubscriptionURL = fmt.Sprintf("/sub/%s/%s", subToken, d.ID)
 		}
 		results = append(results, d)
+	}
+	if err := rows.Err(); err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "internal server error"})
 	}
 
 	if results == nil {

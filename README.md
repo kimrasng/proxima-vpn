@@ -295,12 +295,17 @@ Each account has a **single URL**: `GET /sub/{sub_token}`. The format is chosen 
 |---|:---:|:---:|:---:|:---:|:---:|
 | VLESS Reality | ✅ | ✅ | ✅ | — | — |
 | VMess · Trojan · Shadowsocks | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Hysteria2 | — | ✅ | ✅ | — | — |
-| WireGuard | — | ✅ | ✅ | — | — |
+| Hysteria2 | — | — | ✅ | — | — |
+| WireGuard | — | — | — | — | — |
 
 - Responses carry `Subscription-Userinfo`, `Profile-Update-Interval` and `Profile-Title`, so apps show remaining data and expiry natively.
-- WireGuard is also available as a downloadable `.conf`.
-- **No device registration step.** Every app on an account uses the account's UUID; client-supplied identity headers such as `x-hwid` are ignored. Server-observed concurrent client-address enforcement is under development; the existing UUID-slot limiter cannot distinguish several clients sharing that UUID.
+- Standard subscription apps use the account UUID. The server ignores client-supplied identity headers such as `x-hwid`. Server-observed concurrent client-address enforcement is under development.
+
+#### Connect with WireGuard or Hysteria2
+
+1. Create a WireGuard or Hysteria2 inbound on an exit node and allow UDP on its port. The panel generates the WireGuard server key. WireGuard uses IPv4 forwarding and NAT, so allow forwarding from `wg0` in the host firewall. Issue Hysteria2's certificate in the node's TLS settings.
+2. Assign the route to a plan without speed or data limits. Use UDP for relayed routes. Once the agent reports the current settings applied, the portal offers the corresponding connection method.
+3. Under **Subscription → Connect by app**, choose a server and create one WireGuard profile per device, then import the `.conf` or scan its QR code. For Hysteria2, add its URL as a remote profile in sing-box 1.12 or later.
 
 ### Plans, limits and billing
 

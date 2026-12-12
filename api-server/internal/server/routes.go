@@ -340,6 +340,8 @@ func (s *Server) registerRoutes() {
 	user.Get("/announcements", userPortalHandler.ListAnnouncements)
 
 	subscriptionHandler := handlers.NewSubscriptionHandler(s.db, s.config.Subscription.UpdateInterval)
+	user.Get("/connection-options", subscriptionHandler.ConnectionOptions)
+	user.Get("/devices/:id/wireguard", subscriptionHandler.WireGuardProfile)
 	subLimiter := limiter.New(limiter.Config{
 		Max:        60,
 		Expiration: 1 * time.Minute,

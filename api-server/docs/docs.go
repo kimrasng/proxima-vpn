@@ -3689,7 +3689,7 @@ const docTemplate = `{
         },
         "/sub/{sub_token}/{device_id}": {
             "get": {
-                "description": "Returns proxy configuration for a device based on subscription token",
+                "description": "Returns proxy configuration for a client type or a legacy device",
                 "produces": [
                     "text/plain"
                 ],
@@ -3707,15 +3707,21 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
-                        "description": "Device ID",
+                        "description": "Client type (clash-meta, clash, sing-box, v2ray, surfboard, quantumult, wireguard) or legacy device ID",
                         "name": "device_id",
                         "in": "path",
                         "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Set to hysteria2 to generate a Hysteria2-only remote profile for sing-box 1.12 or later",
+                        "name": "protocol",
+                        "in": "query"
                     }
                 ],
                 "responses": {
                     "200": {
-                        "description": "Base64-encoded proxy configuration",
+                        "description": "Proxy configuration",
                         "schema": {
                             "type": "string"
                         }
@@ -3788,6 +3794,40 @@ const docTemplate = `{
                 }
             }
         },
+        "/user/connection-options": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Lists applied, permitted routes for the authenticated subscriber. These connection methods require a plan without speed or traffic limits.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "user-portal"
+                ],
+                "summary": "List available native WireGuard routes and sing-box Hysteria2 support",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/handlers.connectionOptionsResponse"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/user/devices": {
             "get": {
                 "security": [
@@ -3830,7 +3870,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Registers a new device for the authenticated user",
+                "description": "Registers a new device for the authenticated user. A WireGuard-only device is independent of the account subscription and requires an unlimited plan.",
                 "consumes": [
                     "application/json"
                 ],
@@ -3913,6 +3953,79 @@ const docTemplate = `{
                 "responses": {
                     "204": {
                         "description": "No Content"
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/user/devices/{id}/wireguard": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "text/plain"
+                ],
+                "tags": [
+                    "user-portal"
+                ],
+                "summary": "Download a native WireGuard profile for one device and route",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "WireGuard device ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "WireGuard route ID from connection options",
+                        "name": "route_id",
+                        "in": "query",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "WireGuard configuration",
+                        "schema": {
+                            "type": "string"
+                        },
+                        "headers": {
+                            "Cache-Control": {
+                                "type": "string",
+                                "description": "no-store"
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
                     },
                     "404": {
                         "description": "Not Found",
@@ -4796,6 +4909,20 @@ const docTemplate = `{
                 }
             }
         },
+        "handlers.connectionOptionsResponse": {
+            "type": "object",
+            "properties": {
+                "hysteria2": {
+                    "type": "boolean"
+                },
+                "wireguard": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/handlers.wireGuardRouteOption"
+                    }
+                }
+            }
+        },
         "handlers.createAnnouncementRequest": {
             "type": "object",
             "properties": {
@@ -4818,6 +4945,9 @@ const docTemplate = `{
             "properties": {
                 "name": {
                     "type": "string"
+                },
+                "wireguard_only": {
+                    "type": "boolean"
                 }
             }
         },
@@ -4984,6 +5114,9 @@ const docTemplate = `{
                 "wg_public_key": {
                     "type": "string"
                 },
+                "wireguard_only": {
+                    "type": "boolean"
+                },
                 "xray_uuid": {
                     "type": "string"
                 }
@@ -5044,6 +5177,9 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "protocol": {
+                    "type": "string"
+                },
+                "runtime_status": {
                     "type": "string"
                 },
                 "settings": {
@@ -6059,6 +6195,17 @@ const docTemplate = `{
                     "type": "boolean"
                 },
                 "window": {
+                    "type": "string"
+                }
+            }
+        },
+        "handlers.wireGuardRouteOption": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string"
+                },
+                "name": {
                     "type": "string"
                 }
             }

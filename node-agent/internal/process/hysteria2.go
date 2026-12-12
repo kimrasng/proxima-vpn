@@ -2,6 +2,7 @@ package process
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -32,6 +33,11 @@ type Hysteria2Config struct {
 	Auth      *Hysteria2Auth      `json:"auth,omitempty"`
 	Users     []Hysteria2User     `json:"users,omitempty"`
 	Bandwidth *Hysteria2Bandwidth `json:"bandwidth,omitempty"`
+	ACL       *Hysteria2ACL       `json:"acl,omitempty"`
+}
+
+type Hysteria2ACL struct {
+	Inline []string `json:"inline"`
 }
 
 // Hysteria2TLS holds TLS certificate configuration.
@@ -109,7 +115,7 @@ func (m *Hysteria2Manager) Start() error {
 	m.running = true
 	m.done = make(chan struct{})
 
-	go m.waitForExit()
+	go m.waitForExit(m.cmd, m.done)
 
 	return nil
 }
@@ -125,25 +131,19 @@ func (m *Hysteria2Manager) Stop() error {
 		return nil
 	}
 
-	if err := m.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		m.running = false
-		m.cmd = nil
-		m.mu.Unlock()
-		return nil
-	}
-
+	cmd := m.cmd
 	done := m.done
+	err := cmd.Process.Signal(syscall.SIGTERM)
 	m.mu.Unlock()
+	if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("signal hysteria2: %w", err)
+	}
 
 	select {
 	case <-done:
 		return nil
 	case <-time.After(hysteria2StopTimeout):
-		m.mu.Lock()
-		if m.cmd != nil && m.cmd.Process != nil {
-			_ = m.cmd.Process.Kill()
-		}
-		m.mu.Unlock()
+		_ = cmd.Process.Kill()
 		<-done
 		return fmt.Errorf("hysteria2 did not exit gracefully, killed")
 	}
@@ -204,8 +204,8 @@ func (m *Hysteria2Manager) writeConfig(data []byte) error {
 	return nil
 }
 
-func (m *Hysteria2Manager) waitForExit() {
-	err := m.cmd.Wait()
+func (m *Hysteria2Manager) waitForExit(cmd *exec.Cmd, done chan struct{}) {
+	err := cmd.Wait()
 
 	m.mu.Lock()
 	if info, statErr := os.Lstat(m.historySocket); statErr == nil && info.Mode()&os.ModeSocket != 0 {
@@ -215,9 +215,8 @@ func (m *Hysteria2Manager) waitForExit() {
 	}
 	m.running = false
 	m.cmd = nil
+	close(done)
 	m.mu.Unlock()
-
-	close(m.done)
 
 	if err != nil {
 		log.Printf("[hysteria2] process exited with error: %v", err)

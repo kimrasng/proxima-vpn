@@ -2,6 +2,8 @@ package subscription
 
 import (
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 )
 
@@ -18,9 +20,12 @@ func GenerateWireGuardConf(node NodeInfo) ([]byte, error) {
 	sb.WriteString("[Interface]\n")
 	fmt.Fprintf(&sb, "PrivateKey = %s\n", node.WGPrivateKey)
 	fmt.Fprintf(&sb, "Address = %s\n", node.WGAddress)
+	if node.WGDNS != "" {
+		fmt.Fprintf(&sb, "DNS = %s\n", node.WGDNS)
+	}
 	sb.WriteString("\n[Peer]\n")
 	fmt.Fprintf(&sb, "PublicKey = %s\n", node.WGPeerPublicKey)
-	fmt.Fprintf(&sb, "Endpoint = %s:%d\n", node.IP, node.Port)
+	fmt.Fprintf(&sb, "Endpoint = %s\n", net.JoinHostPort(node.IP, strconv.Itoa(node.Port)))
 	sb.WriteString("AllowedIPs = 0.0.0.0/0, ::/0\n")
 	sb.WriteString("PersistentKeepalive = 25\n")
 

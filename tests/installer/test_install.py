@@ -18,14 +18,14 @@ STUB = Path(__file__).with_name("stub.py")
 
 
 class InstallerTest(unittest.TestCase):
-    def run_install(self, role="relay", manager="apt-get", firewall="ufw", args=(), env=None, existing_xray=False, curlrc=None, init="systemd"):
+    def run_install(self, role="relay", manager="apt-get", firewall="ufw", args=(), env=None, existing_xray=False, curlrc=None, init="systemd", manifest=True):
         with tempfile.TemporaryDirectory(prefix="installer-test-") as temp:
             root = Path(temp).resolve()
             tools = root / "tools"
             tools.mkdir()
             # No inherited PATH: a missing stub must fail instead of executing a
             # host package manager, firewall, service manager, or network client.
-            for command in ("python3", "jq", "mkdir", "chmod", "cp", "cat", "grep", "sort", "head", "rm"):
+            for command in ("python3", "jq", "mkdir", "chmod", "cp", "cat", "grep", "sort", "head", "rm", "dirname", "install"):
                 real = shutil.which(command)
                 self.assertIsNotNone(real, "Test prerequisite not found: " + command)
                 (tools / command).symlink_to(real)
@@ -43,6 +43,12 @@ class InstallerTest(unittest.TestCase):
             if existing_xray:
                 (root / "usr/local/bin").mkdir(parents=True)
                 (root / "usr/local/bin/xray").write_text("existing xray")
+            manifest_path = root / "runtimes.json"
+            if manifest:
+                manifest_path.write_text(json.dumps({"artifacts": [
+                    {"runtime": "xray", "path": "xray-linux-amd64"},
+                    {"runtime": "hysteria2", "path": "hysteria-linux-amd64"},
+                ]}))
 
             # Rewrite every absolute installation path, including heredoc output
             # and direct node-agent execution. This is a temporary COPY; the real
@@ -59,6 +65,7 @@ class InstallerTest(unittest.TestCase):
                 "TMPDIR": str(root / "tmp"),
                 "INSTALL_TEST_ROOT": str(root),
                 "INSTALL_TEST_ROLE_RESPONSE": json.dumps({"role": role}),
+                "PROXIMA_RUNTIME_MANIFEST": str(manifest_path),
             }
             if env:
                 install_env.update(env)
@@ -80,6 +87,7 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(any("XTLS/Xray-core" in arg for command in commands for arg in command))
         self.assertFalse(any(command[0] == "unzip" for command in commands))
         self.assertFalse(any("unzip" in command[1:] for command in commands if command[0] in ("apt-get", "yum", "dnf", "apk")))
+        self.assertFalse(any("wireguard-tools" in command or command[:2] == ["node-agent", "install-runtime"] for command in commands))
         self.assertEqual("usr/local/bin/xray" in files, existing)
 
     def test_relay_common_dependencies_and_systemd_without_vpn_for_each_package_manager(self):
@@ -103,21 +111,23 @@ class InstallerTest(unittest.TestCase):
                 self.assertEqual(role_call[-1], "https://panel.test/api/v1/nodes/test-id/role")
                 self.assertIn("X-Node-Key: test-key", role_call)
 
-    def test_exit_and_both_register_and_fetch_authoritative_role_before_xray(self):
+    def test_exit_and_both_install_protocol_tools_after_authoritative_role(self):
         for role in ("exit", "both"):
             with self.subTest(role=role):
                 result, commands, files = self.run_install(role)
                 self.assert_success(result)
                 register = next(i for i, command in enumerate(commands) if command[0] == "node-agent")
                 role_fetch = next(i for i, command in enumerate(commands) if command[-1].endswith("/role"))
-                vpn_packages = next(i for i, command in enumerate(commands) if command[0] == "apt-get" and "unzip" in command)
-                version_fetch = next(i for i, command in enumerate(commands) if command[-1].endswith("releases/latest"))
+                vpn_packages = next(i for i, command in enumerate(commands) if command[0] == "apt-get" and "wireguard-tools" in command)
+                xray_install = next(i for i, command in enumerate(commands) if command[:4] == ["node-agent", "install-runtime", "--runtime", "xray"])
+                hysteria_install = next(i for i, command in enumerate(commands) if command[:4] == ["node-agent", "install-runtime", "--runtime", "hysteria2"])
                 self.assertLess(register, role_fetch)
                 self.assertLess(role_fetch, vpn_packages)
-                self.assertLess(vpn_packages, version_fetch)
+                self.assertLess(vpn_packages, xray_install)
+                self.assertLess(xray_install, hysteria_install)
                 self.assertIn("usr/local/bin/xray", files)
-                self.assertTrue(any(command[0] == "unzip" for command in commands))
-                self.assertTrue(any(command[-1].endswith("v26.3.27/Xray-linux-64.zip") for command in commands))
+                self.assertIn("usr/local/bin/hysteria", files)
+                self.assertIn("etc/node-agent/runtime-manifest.json", files)
 
     def test_role_failures_abort_before_vpn_or_service_start(self):
         scenarios = (
@@ -255,18 +265,19 @@ class InstallerTest(unittest.TestCase):
         self.assert_no_vpn(commands, files, existing=True)
         self.assertEqual(files["usr/local/bin/xray"], "existing xray")
 
-    def test_exit_retains_xray_version_floor(self):
-        result, commands, files = self.run_install("exit", env={"XRAY_VERSION": "v24.12.31"})
+    def test_exit_requires_manifest_without_stock_runtime_fallback(self):
+        result, commands, files = self.run_install("exit", manifest=False, existing_xray=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("older than the required v25.1.1", result.stdout)
-        self.assertNotIn("usr/local/bin/xray", files)
+        self.assertIn("Provision a local runtime manifest", result.stdout)
+        self.assertEqual(files["usr/local/bin/xray"], "existing xray")
+        self.assertFalse(any(command[:2] == ["node-agent", "install-runtime"] for command in commands))
         self.assertNotIn(["systemctl", "start", "node-agent"], commands)
 
-    def test_exit_arm64_pin_keeps_architecture_download_without_latest_lookup(self):
-        result, commands, files = self.run_install("exit", env={"XRAY_VERSION": "v25.1.1", "INSTALL_TEST_ARCH": "aarch64"})
+    def test_exit_arm64_uses_agent_download_and_pinned_runtime_installer(self):
+        result, commands, files = self.run_install("exit", env={"INSTALL_TEST_ARCH": "aarch64"})
         self.assert_success(result)
         self.assertIn("usr/local/bin/xray", files)
-        self.assertTrue(any(command[-1].endswith("v25.1.1/Xray-linux-arm64-v8a.zip") for command in commands))
+        self.assertTrue(any(command[-1].endswith("/downloads/node-agent-linux-arm64") for command in commands))
         self.assertFalse(any(command[-1].endswith("releases/latest") for command in commands))
 
     def test_relay_keeps_agent_download_fallback_without_xray(self):
@@ -300,7 +311,7 @@ class InstallerTest(unittest.TestCase):
                 self.assertIn("rc-service node-agent status", result.stdout)
                 self.assertNotIn("bash <(", result.stdout)
                 if role == "exit":
-                    self.assertIn(["apk", "add", "--no-cache", "-q", "unzip"], commands)
+                    self.assertIn(["apk", "add", "--no-cache", "-q", "wireguard-tools"], commands)
                     self.assertIn("usr/local/bin/xray", files)
                 else:
                     self.assert_no_vpn(commands, files)

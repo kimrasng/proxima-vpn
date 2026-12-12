@@ -42,7 +42,7 @@ test.describe("PHS-027 user subscription domains", () => {
       json: { name: "Browser fixture", email: "fixture@example.test", sub_token: "fixture/token+value" },
     }));
     await page.goto("/portal/devices");
-    await expect(page.getByText(en.user.devices.noPlan, { exact: true })).toBeVisible();
+    await expect(page.getByText(en.user.devices.noPlanTitle, { exact: true })).toBeVisible();
     await expect(page.locator("code")).toHaveCount(0);
     await expect(page.getByRole("tab")).toHaveCount(0);
   });
@@ -118,7 +118,7 @@ test.describe("PHS-027 user subscription domains", () => {
     await expect(dialog.locator("code")).toHaveText(`https://working.example.test${fixtureSubscriptionPath}`);
   });
 
-  test("portal exposes only the account URL and QR, without per-app format URLs", async ({ page }) => {
+  test("portal shows the account URL before an app is selected", async ({ page }) => {
     await page.goto("/portal/devices");
     await expectOnlyAccountUrl(page, `https://blocked.example.test${fixtureSubscriptionPath}`);
     await expect(page.getByRole("button", { name: en.user.devices.overrideTitle })).toHaveCount(0);
@@ -126,6 +126,45 @@ test.describe("PHS-027 user subscription domains", () => {
     await page.getByRole("tab", { name: "working.example.test", exact: true }).click();
     await expectOnlyAccountUrl(page, `https://working.example.test${fixtureSubscriptionPath}`);
     await expect(page.getByRole("button", { name: en.user.devices.showQr, exact: true })).toBeVisible();
+  });
+
+  test("Hysteria2 uses the selected subscription domain and the dedicated sing-box profile", async ({ page }) => {
+    await page.route("**/api/v1/user/connection-options", (route) => route.fulfill({ json: { wireguard: [], hysteria2: true } }));
+    await page.goto("/portal/devices");
+    await page.getByRole("button", { name: /VPN app Choose your VPN app/ }).click();
+    await page.getByRole("option", { name: "sing-box (Hysteria2)" }).click();
+    const url = page.getByRole("textbox", { name: en.user.protocolConnect.singBoxUrl });
+    await expect(url).toHaveValue(`https://blocked.example.test${fixtureSubscriptionPath}/sing-box?protocol=hysteria2`);
+    await page.getByRole("tab", { name: "working.example.test", exact: true }).click();
+    await expect(url).toHaveValue(`https://working.example.test${fixtureSubscriptionPath}/sing-box?protocol=hysteria2`);
+    await expectOnlyAccountUrl(page, `https://working.example.test${fixtureSubscriptionPath}`);
+  });
+
+  test("WireGuard creates a separate profile and downloads that server's configuration", async ({ page }) => {
+    const device = { id: "new-wireguard-device", name: "Laptop", wireguard_only: true };
+    await page.route("**/api/v1/user/connection-options", (route) => route.fulfill({
+      json: { wireguard: [{ id: "seoul", name: "Seoul" }], hysteria2: false },
+    }));
+    await page.route("**/api/v1/user/devices", (route) => {
+      if (route.request().method() === "POST") {
+        expect(route.request().postDataJSON()).toEqual({ name: "Laptop", wireguard_only: true });
+        return route.fulfill({ status: 201, json: device });
+      }
+      return route.fulfill({ json: [{ id: "legacy-account", name: "Account" }] });
+    });
+    await page.route("**/api/v1/user/devices/new-wireguard-device/wireguard?route_id=seoul", (route) => route.fulfill({
+      contentType: "text/plain", body: "[Interface]\nPrivateKey = fixture\n[Peer]\nEndpoint = wg.example.test:51820\n",
+    }));
+    await page.goto("/portal/devices");
+    await page.getByRole("button", { name: /VPN app Choose your VPN app/ }).click();
+    await page.getByRole("option", { name: "WireGuard", exact: true }).click();
+    await page.getByRole("textbox", { name: "Device name" }).fill("Laptop");
+    await page.getByRole("button", { name: "Create profile", exact: true }).click();
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByRole("button", { name: "Download .conf", exact: true }).click(),
+    ]);
+    expect(download.suggestedFilename()).toBe("Proxima.conf");
   });
 
   for (const { name, row } of malformedRows) {

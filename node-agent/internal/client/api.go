@@ -78,15 +78,16 @@ type StatsPayload struct {
 // the panel tell "agent alive" apart from "Xray actually serving the config we
 // published".
 type HeartbeatPayload struct {
-	CPU         float64 `json:"cpu_usage"`
-	Memory      float64 `json:"memory_usage"`
-	Disk        float64 `json:"disk_usage"`
-	LoadAvg     float64 `json:"load_avg"`
-	NetworkIn   float64 `json:"network_in"`
-	NetworkOut  float64 `json:"network_out"`
-	XrayVersion string  `json:"xray_version,omitempty"`
-	ConfigHash  string  `json:"config_hash,omitempty"`
-	XrayRunning bool    `json:"xray_running"`
+	CPU             float64           `json:"cpu_usage"`
+	Memory          float64           `json:"memory_usage"`
+	Disk            float64           `json:"disk_usage"`
+	LoadAvg         float64           `json:"load_avg"`
+	NetworkIn       float64           `json:"network_in"`
+	NetworkOut      float64           `json:"network_out"`
+	XrayVersion     string            `json:"xray_version,omitempty"`
+	ConfigHash      string            `json:"config_hash,omitempty"`
+	XrayRunning     bool              `json:"xray_running"`
+	AppliedInbounds map[string]string `json:"applied_inbounds,omitempty"`
 	// Reports whether tc shaping is in force. Without this a node that cannot
 	// run tc serves speed-limited users at full rate and nothing says so.
 	ShapingMode  string `json:"shaping_mode,omitempty"`
@@ -113,6 +114,7 @@ type NodeStatus struct {
 	XrayVersion       string
 	ConfigHash        string
 	XrayRunning       bool
+	AppliedInbounds   map[string]string
 	ShapingOK         bool
 	ShapingTiers      int
 	ShapingError      string
@@ -268,19 +270,20 @@ func (c *APIClient) SendHeartbeat(ctx context.Context, cpu, memory, disk, loadAv
 
 func (c *APIClient) SendHeartbeatWithClosures(ctx context.Context, cpu, memory, disk, loadAvg, networkIn, networkOut float64, status NodeStatus) ([]nodeprov.TransportClosure, error) {
 	payload := HeartbeatPayload{
-		CPU:          cpu,
-		Memory:       memory,
-		Disk:         disk,
-		LoadAvg:      loadAvg,
-		NetworkIn:    networkIn,
-		NetworkOut:   networkOut,
-		XrayVersion:  status.XrayVersion,
-		ConfigHash:   status.ConfigHash,
-		XrayRunning:  status.XrayRunning,
-		ShapingMode:  status.ShapingMode,
-		ShapingOK:    status.ShapingOK,
-		ShapingTiers: status.ShapingTiers,
-		ShapingError: status.ShapingError,
+		CPU:             cpu,
+		Memory:          memory,
+		Disk:            disk,
+		LoadAvg:         loadAvg,
+		NetworkIn:       networkIn,
+		NetworkOut:      networkOut,
+		XrayVersion:     status.XrayVersion,
+		ConfigHash:      status.ConfigHash,
+		XrayRunning:     status.XrayRunning,
+		AppliedInbounds: status.AppliedInbounds,
+		ShapingMode:     status.ShapingMode,
+		ShapingOK:       status.ShapingOK,
+		ShapingTiers:    status.ShapingTiers,
+		ShapingError:    status.ShapingError,
 
 		PolicyFingerprint: status.PolicyFingerprint,
 		PolicyError:       status.PolicyError,
@@ -585,8 +588,10 @@ func (c *APIClient) SendStats(ctx context.Context, batchID string, stats []Traff
 // TLSDomain is the domain/email an admin requested for this node via the
 // panel's "Issue Certificate" action.
 type TLSDomain struct {
-	Domain string `json:"domain"`
-	Email  string `json:"email"`
+	Domain   string `json:"domain"`
+	Email    string `json:"email"`
+	CertFile string `json:"cert_file"`
+	KeyFile  string `json:"key_file"`
 }
 
 // GetTLSDomain fetches the TLS domain/email currently requested for this

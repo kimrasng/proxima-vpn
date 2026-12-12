@@ -18,6 +18,7 @@ import {
   Link,
 } from "@cloudscape-design/components";
 import { QRCodeSVG } from "qrcode.react";
+import ProtocolConnect from "../../components/ProtocolConnect";
 import type { PublicSubscriptionDomain, UserProfile } from "../../api/types";
 import * as userApi from "../../api/user";
 
@@ -263,6 +264,8 @@ export default function Devices() {
     <ContentLayout header={<Header variant="h1" description={t("user.devices.description")}>{t("user.devices.title")}</Header>}>
       <SpaceBetween size="l">
         <Flashbar items={flash} />
+
+        {accountUrl && <ProtocolConnect accountUrl={accountUrl} />}
 
         {subToken && (
           <Container header={<Header variant="h2">{t("user.devices.accountUrl")}</Header>}>

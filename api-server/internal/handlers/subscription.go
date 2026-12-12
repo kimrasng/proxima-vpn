@@ -48,6 +48,7 @@ type subscriptionUser struct {
 
 type subscriptionNode struct {
 	ID                    string
+	RouteID               string
 	Name                  string
 	IP                    string
 	Port                  int
@@ -57,6 +58,7 @@ type subscriptionNode struct {
 	RealityShortID        string
 	TLSCertFile           *string
 	TLSKeyFile            *string
+	TLSDomain             string
 	VmessPort             *int
 	TrojanPort            *int
 	SSPort                *int
@@ -73,14 +75,18 @@ type subscriptionNode struct {
 	HeartbeatFresh        bool
 	RealityReady          bool
 	DeviceBandwidthReady  bool
+	AppliedInbounds       map[string]string
+	WireGuardInbound      auxiliaryInbound
+	Hysteria2Inbound      auxiliaryInbound
 
 	// Chain fields. EntryHost/EntryPort are empty on a direct chain, which is
 	// reached at the exit's own address; on a relayed chain they are the address
 	// the client dials, and ChainExitPort says which of the exit's ports the relay
 	// forwards it to - i.e. which protocol this chain carries.
-	EntryHost     string
-	EntryPort     *int
-	ChainExitPort int
+	EntryHost      string
+	EntryPort      *int
+	ChainExitPort  int
+	ChainTransport string
 }
 
 // relayed reports whether this row is reached through a relay pool.
@@ -106,6 +112,7 @@ func (n subscriptionNode) dialHost() string {
 // @Produce plain
 // @Param sub_token path string true "Subscription token"
 // @Param device_id path string true "Client type (clash-meta, clash, sing-box, v2ray, surfboard, quantumult, wireguard) or legacy device ID"
+// @Param protocol query string false "Set to hysteria2 to generate a Hysteria2-only remote profile for sing-box 1.12 or later"
 // @Success 200 {string} string "Proxy configuration"
 // @Failure 400 {object} map[string]string
 // @Failure 403 {object} map[string]string
@@ -139,7 +146,7 @@ func (h *SubscriptionHandler) getSubscriptionForDevice(c *fiber.Ctx, deviceID, f
 		 FROM users u
 		 JOIN devices d ON d.user_id = u.id
 		 LEFT JOIN plans p ON u.plan_id = p.id
-		 WHERE u.sub_token = $1 AND d.id = $2 AND d.retired_at IS NULL`,
+		 WHERE u.sub_token = $1 AND d.id = $2 AND d.retired_at IS NULL AND NOT d.wireguard_only`,
 		subToken, deviceID,
 	).Scan(
 		&user.ID, &user.PlanID, &user.IsActive, &user.Status,
@@ -160,20 +167,29 @@ func (h *SubscriptionHandler) getSubscriptionForDevice(c *fiber.Ctx, deviceID, f
 	if status, message := subscriptionEligibility(user); status != 0 {
 		return c.Status(status).JSON(fiber.Map{"error": message})
 	}
+	nodes, err := h.subscriptionNodes(ctx, user.PlanID, user.Language)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to fetch nodes"})
+	}
+	return h.renderDeviceSubscription(c, ctx, user, deviceUUID, deviceWGPrivateKey, deviceWGAddress, formatOverride, nodes)
+}
 
+func (h *SubscriptionHandler) subscriptionNodes(ctx context.Context, planID, language string) ([]subscriptionNode, error) {
 	rows, err := h.db.Query(ctx,
-		`SELECT n.id, COALESCE(NULLIF(nl.name, ''), NULLIF(c.name, ''), n.name), host(n.ip), n.port, n.public_port, n.status,
+		`SELECT n.id, c.id, COALESCE(NULLIF(nl.name, ''), NULLIF(c.name, ''), n.name), host(n.ip), n.port, n.public_port, n.status,
 		        n.reality_public_key, n.reality_short_id,
-		        n.tls_cert_file, n.tls_key_file,
+		        n.tls_cert_file, n.tls_key_file, n.tls_domain,
 		        vmessib.port, trojanib.port, ssib.port, ssib.settings->>'password',
 		        wgib.port, wgib.settings->>'private_key',
 		        hy2ib.port,
 		        COALESCE(CASE WHEN c.entry_node_id IS NOT NULL THEN med.hostname ELSE c.entry_host END, ''),
-		        c.entry_port, c.exit_port,
+		        c.entry_port, c.exit_port, c.transport,
 		        realityib.ports, COALESCE(n.reality_client_sni, ''), COALESCE(n.reality_sni_status, ''),
 		        COALESCE(n.config_hash, ''), COALESCE(n.xray_running, false),
 		        COALESCE(n.last_seen >= NOW() - INTERVAL '40 seconds', false),
-              COALESCE(n.shaping_ok,false) AND n.shaping_mode = 'device_global_v1'
+               COALESCE(n.shaping_ok,false) AND n.shaping_mode = 'device_global_v1',
+		        n.applied_inbounds, COALESCE(wgib.id::text, ''), wgib.settings,
+		        COALESCE(hy2ib.id::text, ''), hy2ib.settings
 		 FROM node_chains c
 		 JOIN node_group_chains ngc ON ngc.chain_id = c.id
 		 JOIN node_groups ng ON ngc.node_group_id = ng.id
@@ -202,12 +218,12 @@ func (h *SubscriptionHandler) getSubscriptionForDevice(c *fiber.Ctx, deviceID, f
 		     ORDER BY created_at LIMIT 1
 		 ) ssib ON true
 		 LEFT JOIN LATERAL (
-		     SELECT port, settings FROM inbounds
+		     SELECT id, port, settings FROM inbounds
 		     WHERE node_id = n.id AND protocol = 'wireguard' AND enabled = true
 		     ORDER BY created_at LIMIT 1
 		 ) wgib ON true
 		 LEFT JOIN LATERAL (
-		     SELECT port FROM inbounds
+		     SELECT id, port, settings FROM inbounds
 		     WHERE node_id = n.id AND protocol = 'hysteria2' AND enabled = true
 		     ORDER BY created_at LIMIT 1
 		 ) hy2ib ON true
@@ -225,12 +241,10 @@ func (h *SubscriptionHandler) getSubscriptionForDevice(c *fiber.Ctx, deviceID, f
 		   ))
 		   AND ((c.entry_node_id IS NULL AND c.relay_pool_id IS NULL) OR c.health <> 'unhealthy')
 		 ORDER BY c.priority DESC, n.name ASC`,
-		user.PlanID, user.Language,
+		planID, language,
 	)
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": "failed to fetch nodes",
-		})
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -238,31 +252,39 @@ func (h *SubscriptionHandler) getSubscriptionForDevice(c *fiber.Ctx, deviceID, f
 	for rows.Next() {
 		var node subscriptionNode
 		if err := rows.Scan(
-			&node.ID, &node.Name, &node.IP, &node.Port, &node.PublicPort,
+			&node.ID, &node.RouteID, &node.Name, &node.IP, &node.Port, &node.PublicPort,
 			&node.Status, &node.RealityPublicKey, &node.RealityShortID,
-			&node.TLSCertFile, &node.TLSKeyFile,
+			&node.TLSCertFile, &node.TLSKeyFile, &node.TLSDomain,
 			&node.VmessPort, &node.TrojanPort, &node.SSPort, &node.SSPassword,
 			&node.WGPort, &node.WGServerPrivateKey,
 			&node.HY2Port,
-			&node.EntryHost, &node.EntryPort, &node.ChainExitPort,
+			&node.EntryHost, &node.EntryPort, &node.ChainExitPort, &node.ChainTransport,
 			&node.RealityPorts, &node.RealitySNI, &node.RealityStatus,
 			&node.ConfigHash, &node.XrayRunning, &node.HeartbeatFresh, &node.DeviceBandwidthReady,
+			&node.AppliedInbounds, &node.WireGuardInbound.ID, &node.WireGuardInbound.Settings,
+			&node.Hysteria2Inbound.ID, &node.Hysteria2Inbound.Settings,
 		); err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-				"error": "failed to read nodes",
-			})
+			return nil, err
 		}
 		nodes = append(nodes, node)
 	}
-	if err := rows.Err(); err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": "failed to read nodes",
-		})
+	return nodes, rows.Err()
+}
+
+func (h *SubscriptionHandler) renderDeviceSubscription(c *fiber.Ctx, ctx context.Context, user subscriptionUser, deviceUUID string, deviceWGPrivateKey, deviceWGAddress *string, formatOverride string, nodes []subscriptionNode) error {
+	format := resolveSubscriptionFormat(c, formatOverride)
+	protocol := c.Query("protocol")
+	if protocol != "" && (protocol != "hysteria2" || format != formatSingbox) {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "protocol must be hysteria2 with the sing-box format"})
 	}
-	rows.Close()
+	if format == formatHTML {
+		return renderSubscriptionPage(c, user)
+	}
 	realityService := services.NewXrayConfigService(h.db)
-	for i := range nodes {
-		nodes[i].RealitySNI, nodes[i].GeneratedRealityPorts, nodes[i].RealityReady = realityApplied(ctx, h.db, realityService, nodes[i])
+	if protocol == "" {
+		for i := range nodes {
+			nodes[i].RealitySNI, nodes[i].GeneratedRealityPorts, nodes[i].RealityReady = realityApplied(ctx, h.db, realityService, nodes[i])
+		}
 	}
 
 	// Limited devices are VLESS-only. Their authenticated identity selects a
@@ -270,11 +292,6 @@ func (h *SubscriptionHandler) getSubscriptionForDevice(c *fiber.Ctx, deviceID, f
 	speedMbps := 0
 	if user.SpeedLimit != nil && *user.SpeedLimit > 0 {
 		speedMbps = int(*user.SpeedLimit)
-	}
-
-	format := resolveSubscriptionFormat(c, formatOverride)
-	if format == formatHTML {
-		return renderSubscriptionPage(c, user)
 	}
 
 	var body []byte
@@ -300,11 +317,26 @@ func (h *SubscriptionHandler) getSubscriptionForDevice(c *fiber.Ctx, deviceID, f
 		contentType = "text/yaml; charset=utf-8"
 
 	case formatSingbox:
-		nodeInfos := buildNodeInfoList(nodes, deviceUUID, speedMbps, deviceWGPrivateKey, deviceWGAddress)
+		var nodeInfos []subscription.NodeInfo
+		if protocol == "hysteria2" {
+			if auxiliaryPlanEligible(user) {
+				for _, node := range nodes {
+					if info, ok := node.auxiliaryEndpoint("hysteria2"); ok {
+						nodeInfos = append(nodeInfos, info)
+					}
+				}
+			}
+		} else {
+			nodeInfos = buildNodeInfoList(nodes, deviceUUID, speedMbps, deviceWGPrivateKey, deviceWGAddress)
+		}
 		if len(nodeInfos) == 0 {
 			return noReadyServers(c)
 		}
-		result, err := subscription.GenerateSingbox(nodeInfos, deviceUUID)
+		generate := subscription.GenerateSingbox
+		if protocol == "hysteria2" {
+			generate = subscription.GenerateHysteria2Singbox
+		}
+		result, err := generate(nodeInfos, deviceUUID)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to generate singbox config"})
 		}
@@ -418,7 +450,7 @@ func (h *SubscriptionHandler) getSubscriptionForDevice(c *fiber.Ctx, deviceID, f
 
 	updateInterval := h.updateInterval
 	var dbInterval int
-	err = h.db.QueryRow(ctx,
+	err := h.db.QueryRow(ctx,
 		`SELECT value::int FROM settings WHERE key = 'subscription_update_interval'`,
 	).Scan(&dbInterval)
 	if err == nil && dbInterval > 0 {
@@ -434,6 +466,9 @@ func (h *SubscriptionHandler) getSubscriptionForDevice(c *fiber.Ctx, deviceID, f
 	}
 
 	c.Set("Content-Type", contentType)
+	if protocol == "hysteria2" {
+		c.Set(fiber.HeaderCacheControl, "no-store")
+	}
 	setSubscriptionHeaders(c, user, subscriptionSettings{
 		updateIntervalSeconds: updateInterval,
 		profileTitle:          strings.TrimSpace(profileTitle),

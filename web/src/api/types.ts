@@ -704,8 +704,14 @@ export interface Device {
   xray_uuid: string;
   wg_public_key?: string;
   wg_address?: string;
+  wireguard_only?: boolean;
   subscription_url?: string;
   created_at: string;
+}
+
+export interface ConnectionOptions {
+  wireguard: { id: string; name: string }[];
+  hysteria2: boolean;
 }
 
 // User - Profile
@@ -1107,6 +1113,7 @@ export interface Inbound {
   tag: string;
   settings: Record<string, unknown>;
   enabled: boolean;
+  runtime_status?: 'ready' | 'pending' | 'certificate_required';
   created_at: string;
 }
 

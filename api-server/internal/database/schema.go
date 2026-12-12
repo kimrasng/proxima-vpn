@@ -318,6 +318,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) (migrateErr error) {
 		// node actually applied (compare with GenerateDigest).
 		`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS config_hash TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS xray_running BOOLEAN NOT NULL DEFAULT false`,
+		`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS applied_inbounds JSONB NOT NULL DEFAULT '{}'::jsonb`,
 		// Keeps the retention sweeps (scheduler/retention.go) off full scans.
 		`CREATE INDEX IF NOT EXISTS idx_traffic_logs_created_at ON traffic_logs(created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_node_metrics_history_recorded_at ON node_metrics_history(recorded_at)`,
@@ -352,6 +353,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) (migrateErr error) {
 		// again, so re-admission has to be driven by time or the device flaps
 		// in and out of the config every poll.
 		`ALTER TABLE devices ADD COLUMN IF NOT EXISTS evicted_until TIMESTAMPTZ`,
+		`ALTER TABLE devices ADD COLUMN IF NOT EXISTS wireguard_only BOOLEAN NOT NULL DEFAULT false`,
 
 		// Speed limits are enforced by tc on the node, which needs root and a
 		// resolvable default route. When that fails the tunnel still works and

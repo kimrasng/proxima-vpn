@@ -329,7 +329,7 @@ func (s *XrayConfigService) generate(ctx context.Context, nodeID string) ([]byte
 		   AND u.status = 'active'
 		   AND (u.plan_expires_at IS NULL OR u.plan_expires_at > NOW())
 		   AND (p.traffic_limit IS NULL OR u.traffic_used < p.traffic_limit)
-		   AND d.retired_at IS NULL
+		   AND d.retired_at IS NULL AND NOT d.wireguard_only
 		   AND (d.evicted_until IS NULL OR d.evicted_until <= NOW())
 		 ORDER BY d.xray_uuid`,
 		nodeID,

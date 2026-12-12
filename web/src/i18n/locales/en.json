@@ -1336,6 +1336,13 @@
       }
     },
     "nodeInbounds": {
+      "runtime": {
+        "ready": "Applied on node",
+        "pending": "Waiting for node to apply",
+        "certificate_required": "TLS certificate required",
+        "wireguard": "Allow UDP on the selected port. The panel generates the server key automatically.",
+        "hysteria2": "Allow UDP on the selected port and issue a TLS certificate under this node’s TLS settings."
+      },
       "title": "Inbounds",
       "subtitle": "Configure the protocols and ports this node accepts.",
       "fetchError": "Failed to fetch inbounds",
@@ -2041,6 +2048,30 @@
       "nextResetInHours": "Data resets {{date}} (in {{hours}}h)",
       "trafficUsedSummary": "{{used}} of {{limit}} used this month",
       "nextResetAfterTerm": "Next reset {{date}} (if you extend your plan)"
+    },
+    "protocolConnect": {
+      "title": "Connect by app",
+      "app": "VPN app",
+      "chooseApp": "Choose your VPN app",
+      "refresh": "Refresh availability",
+      "loadError": "Connection options could not be loaded.",
+      "unavailable": "This app has no available servers for your current plan.",
+      "loadDevicesError": "WireGuard profiles could not be loaded.",
+      "route": "Server",
+      "device": "WireGuard profile",
+      "deviceName": "Device name",
+      "deviceLimit": "You have reached your plan’s WireGuard profile limit.",
+      "create": "Create profile",
+      "createError": "The WireGuard profile could not be created.",
+      "download": "Download .conf",
+      "profileError": "The WireGuard configuration could not be fetched. Check server availability and try again.",
+      "wireGuardQr": "WireGuard profile QR code",
+      "wireGuardImport": "Import the file or scan the QR code in WireGuard. New profiles can take up to 30 seconds to activate. Use a separate profile for each device.",
+      "remove": "Remove profile",
+      "removePrompt": "Remove {{name}} and revoke its WireGuard access?",
+      "removeError": "The WireGuard profile could not be removed.",
+      "singBoxUrl": "Hysteria2 subscription URL",
+      "singBoxImport": "Add this URL as a remote profile in sing-box 1.12 or later, then select a server. A new connection becomes available after the node syncs."
     },
     "devices": {
       "accountUrl": "Account subscription URL",

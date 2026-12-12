@@ -1336,6 +1336,13 @@
       }
     },
     "nodeInbounds": {
+      "runtime": {
+        "ready": "노드 적용 완료",
+        "pending": "노드 적용 대기 중",
+        "certificate_required": "TLS 인증서 필요",
+        "wireguard": "선택한 포트의 UDP를 허용하세요. 서버 키는 패널에서 자동으로 생성합니다.",
+        "hysteria2": "선택한 포트의 UDP를 허용하고 이 노드의 TLS 설정에서 인증서를 발급하세요."
+      },
       "title": "인바운드 관리",
       "subtitle": "이 노드가 받아들이는 프로토콜과 포트를 설정합니다.",
       "fetchError": "인바운드 목록을 불러오는데 실패했습니다",
@@ -2041,6 +2048,30 @@
       "nextResetInHours": "데이터 리셋: {{date}} ({{hours}}시간 뒤)",
       "trafficUsedSummary": "월 {{limit}} 중 {{used}} 사용",
       "nextResetAfterTerm": "다음 리셋: {{date}} (플랜을 연장하면 적용)"
+    },
+    "protocolConnect": {
+      "title": "앱별 연결",
+      "app": "VPN 앱",
+      "chooseApp": "사용하는 VPN 앱 선택",
+      "refresh": "연결 가능 여부 새로고침",
+      "loadError": "연결 옵션을 불러오지 못했습니다.",
+      "unavailable": "현재 요금제에서 이 앱으로 연결할 수 있는 서버가 없습니다.",
+      "loadDevicesError": "WireGuard 프로필을 불러오지 못했습니다.",
+      "route": "서버",
+      "device": "WireGuard 프로필",
+      "deviceName": "기기 이름",
+      "deviceLimit": "요금제의 WireGuard 프로필 한도에 도달했습니다.",
+      "create": "프로필 만들기",
+      "createError": "WireGuard 프로필을 만들지 못했습니다.",
+      "download": ".conf 다운로드",
+      "profileError": "WireGuard 설정을 가져오지 못했습니다. 서버 상태를 확인하고 다시 시도하세요.",
+      "wireGuardQr": "WireGuard 프로필 QR 코드",
+      "wireGuardImport": "WireGuard 앱에서 파일을 가져오거나 QR 코드를 스캔하세요. 새 프로필이 활성화되기까지 최대 30초가 걸릴 수 있습니다. 기기마다 별도 프로필을 사용하세요.",
+      "remove": "프로필 삭제",
+      "removePrompt": "{{name}} 프로필을 삭제하고 WireGuard 연결 권한을 회수할까요?",
+      "removeError": "WireGuard 프로필을 삭제하지 못했습니다.",
+      "singBoxUrl": "Hysteria2 구독 URL",
+      "singBoxImport": "sing-box 1.12 이상에서 이 URL을 원격 프로필로 추가한 뒤 서버를 선택하세요. 새 연결은 노드 동기화가 끝나면 사용할 수 있습니다."
     },
     "devices": {
       "accountUrl": "계정 구독 URL",

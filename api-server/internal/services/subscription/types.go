@@ -15,4 +15,5 @@ type NodeInfo struct {
 	WGPrivateKey     string
 	WGPeerPublicKey  string
 	WGAddress        string
+	WGDNS            string
 }

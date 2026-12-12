@@ -1336,6 +1336,13 @@
       }
     },
     "nodeInbounds": {
+      "runtime": {
+        "ready": "节点已应用",
+        "pending": "等待节点应用",
+        "certificate_required": "需要 TLS 证书",
+        "wireguard": "请在所选端口允许 UDP。面板会自动生成服务器密钥。",
+        "hysteria2": "请在所选端口允许 UDP，并在此节点的 TLS 设置中签发证书。"
+      },
       "title": "入站管理",
       "subtitle": "配置此节点接受的协议与端口。",
       "fetchError": "加载入站列表失败",
@@ -2041,6 +2048,30 @@
       "nextResetInHours": "流量重置：{{date}}（{{hours}} 小时后）",
       "trafficUsedSummary": "本月已用 {{used}}，共 {{limit}}",
       "nextResetAfterTerm": "下次重置：{{date}}（续期套餐后生效）"
+    },
+    "protocolConnect": {
+      "title": "按应用连接",
+      "app": "VPN 应用",
+      "chooseApp": "选择 VPN 应用",
+      "refresh": "刷新可用状态",
+      "loadError": "无法加载连接选项。",
+      "unavailable": "当前套餐没有可供此应用连接的服务器。",
+      "loadDevicesError": "无法加载 WireGuard 配置。",
+      "route": "服务器",
+      "device": "WireGuard 配置",
+      "deviceName": "设备名称",
+      "deviceLimit": "已达到套餐的 WireGuard 配置数量上限。",
+      "create": "创建配置",
+      "createError": "无法创建 WireGuard 配置。",
+      "download": "下载 .conf",
+      "profileError": "无法获取 WireGuard 配置。请确认服务器状态后重试。",
+      "wireGuardQr": "WireGuard 配置二维码",
+      "wireGuardImport": "在 WireGuard 中导入文件或扫描二维码。新配置最多需要 30 秒生效。每台设备应使用单独的配置。",
+      "remove": "移除配置",
+      "removePrompt": "移除 {{name}} 并撤销其 WireGuard 访问权限？",
+      "removeError": "无法移除 WireGuard 配置。",
+      "singBoxUrl": "Hysteria2 订阅地址",
+      "singBoxImport": "在 sing-box 1.12 或更高版本中将此地址添加为远程配置，然后选择服务器。节点同步后即可连接。"
     },
     "devices": {
       "accountUrl": "账户订阅 URL",

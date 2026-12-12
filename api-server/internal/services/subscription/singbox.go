@@ -1,6 +1,9 @@
 package subscription
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 func GenerateSingbox(nodes []NodeInfo, userUUID string) ([]byte, error) {
 	var nodeOutbounds []map[string]interface{}
@@ -49,6 +52,44 @@ func GenerateSingbox(nodes []NodeInfo, userUUID string) ([]byte, error) {
 	}
 
 	return json.MarshalIndent(config, "", "  ")
+}
+
+// GenerateHysteria2Singbox builds a complete remote profile for sing-box 1.12+.
+func GenerateHysteria2Singbox(nodes []NodeInfo, userUUID string) ([]byte, error) {
+	outbounds := make([]map[string]interface{}, 0, len(nodes)+2)
+	tags := make([]string, 0, len(nodes))
+	used := map[string]bool{"select": true, "auto": true}
+	for _, node := range nodes {
+		base := node.Name
+		for suffix := 2; used[node.Name]; suffix++ {
+			node.Name = fmt.Sprintf("%s (%d)", base, suffix)
+		}
+		used[node.Name] = true
+		outbounds = append(outbounds, singboxHysteria2(node, userUUID))
+		tags = append(tags, node.Name)
+	}
+	outbounds = append(outbounds,
+		map[string]interface{}{"type": "selector", "tag": "select", "outbounds": append([]string{"auto"}, tags...)},
+		map[string]interface{}{"type": "urltest", "tag": "auto", "outbounds": tags, "interval": "5m"},
+	)
+	return json.MarshalIndent(map[string]interface{}{
+		"inbounds": []map[string]interface{}{{
+			"type": "tun", "tag": "tun-in", "address": []string{"172.19.0.1/30", "fdfe:dcba:9876::1/126"},
+			"auto_route": true, "strict_route": true,
+		}},
+		"outbounds": outbounds,
+		"dns": map[string]interface{}{
+			"servers": []map[string]interface{}{
+				{"type": "local", "tag": "bootstrap"},
+				{"type": "tls", "tag": "tunnel-dns", "server": "1.1.1.1", "detour": "select"},
+			},
+			"final": "tunnel-dns",
+		},
+		"route": map[string]interface{}{
+			"auto_detect_interface": true, "default_domain_resolver": "bootstrap", "final": "select",
+			"rules": []map[string]interface{}{{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}},
+		},
+	}, "", "  ")
 }
 
 func singboxOutbound(node NodeInfo, userUUID string) map[string]interface{} {
@@ -148,15 +189,17 @@ func singboxShadowsocks(node NodeInfo) map[string]interface{} {
 }
 
 func singboxHysteria2(node NodeInfo, userUUID string) map[string]interface{} {
+	tls := map[string]interface{}{"enabled": true}
+	if node.ServerName != "" {
+		tls["server_name"] = node.ServerName
+	}
 	return map[string]interface{}{
 		"type":        "hysteria2",
 		"tag":         node.Name,
 		"server":      node.IP,
 		"server_port": node.Port,
 		"password":    userUUID + ":" + userUUID,
-		"tls": map[string]interface{}{
-			"enabled": true,
-		},
+		"tls":         tls,
 	}
 }
 

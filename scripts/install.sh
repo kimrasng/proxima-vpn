@@ -264,6 +264,14 @@ log_info "Node role: $ROLE"
 
 # --- Install VPN-only dependencies and Xray-core for exit-capable roles ---
 if [[ "$ROLE" != "relay" ]]; then
+    if ! command -v wg >/dev/null || ! command -v wg-quick >/dev/null; then
+        case "$PACKAGE_MANAGER" in
+            apt-get) apt-get install -y -qq wireguard-tools >/dev/null 2>&1 || log_warn "Could not install wireguard-tools." ;;
+            yum|dnf) "$PACKAGE_MANAGER" install -y -q wireguard-tools >/dev/null 2>&1 || log_warn "Could not install wireguard-tools." ;;
+            apk) apk add --no-cache -q wireguard-tools >/dev/null 2>&1 || log_warn "Could not install wireguard-tools." ;;
+            *) log_warn "Install wireguard-tools to use WireGuard on this node." ;;
+        esac
+    fi
     log_step "4/4" "Installing verified history runtimes for $ROLE node..."
     if [[ ! -f "$RUNTIME_MANIFEST" ]]; then
         log_error "Provision a local runtime manifest with --runtime-manifest."

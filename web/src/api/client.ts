@@ -64,6 +64,7 @@ async function request<T>(
   method: string,
   path: string,
   body?: unknown,
+  responseType: 'json' | 'text' = 'json',
 ): Promise<T> {
   // Keep response handling bound to this request even if another API call
   // switches the shared client while fetch is pending.
@@ -115,11 +116,15 @@ async function request<T>(
     return undefined as T;
   }
 
-  return response.json() as Promise<T>;
+  return (responseType === 'text' ? response.text() : response.json()) as Promise<T>;
 }
 
 export function get<T>(path: string): Promise<T> {
   return request<T>('GET', path);
+}
+
+export function getText(path: string): Promise<string> {
+  return request<string>('GET', path, undefined, 'text');
 }
 
 export function post<T>(path: string, body?: unknown): Promise<T> {
