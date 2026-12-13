@@ -14,7 +14,7 @@ The administrator selected per-registered-device maximum speed. Upload and downl
 - Budget-service errors close or reject controlled traffic; there is no unrestricted Freedom fallback for the authenticated VLESS route.
 - Canonical API configuration and digest exclude runtime secrets. Secret-bearing runtime configuration and backups require 0600 permissions.
 - Legacy tier ports remain for existing client configuration compatibility, but no longer define the device bandwidth budget.
-- Limited subscriptions remain VLESS Reality only and require a current config acknowledgment plus device-global shaping mode. Controlled relay paths use the same device routing on the Exit.
+- Speed-limited subscriptions remain VLESS Reality only and require a current config acknowledgment plus device-global shaping mode. Controlled relay paths use the same device routing on the Exit.
 
 ## Rate measurement
 

@@ -6,6 +6,7 @@ import (
 	"log"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/proximavpn/proxima-vpn/node-agent/internal/client"
@@ -20,6 +21,7 @@ type Collector struct {
 	interval    time.Duration
 	cancel      context.CancelFunc
 	outbox      *outbox
+	outboxMu    sync.Mutex
 
 	// A sample already reset in Xray but not yet written to disk (e.g. disk
 	// full). Do not poll Xray again until it has been safely queued.
@@ -86,7 +88,7 @@ func (c *Collector) collect(ctx context.Context) {
 		log.Printf("deliver stats: %v", err)
 	}
 
-	if c.statsClient != nil && len(c.pending) == 0 && c.hasCapacity() {
+	if c.statsClient != nil && len(c.pending) == 0 && c.HasCapacity() {
 		traffic, err := c.statsClient.GetUserTraffic(ctx)
 		if err != nil {
 			log.Printf("collect traffic: %v", err)
@@ -120,9 +122,10 @@ func (c *Collector) collect(ctx context.Context) {
 	}
 }
 
-// hasCapacity reserves space for one maximum-sized batch before resetting
-// Xray, rather than discovering a full outbox after the destructive read.
-func (c *Collector) hasCapacity() bool {
+// HasCapacity checks that the outbox can accept a maximum-sized batch.
+func (c *Collector) HasCapacity() bool {
+	c.outboxMu.Lock()
+	defer c.outboxMu.Unlock()
 	return len(c.outbox.files) < maxBatches && c.outbox.bytes+maxBatchBytes <= maxOutboxBytes
 }
 
@@ -135,40 +138,56 @@ func (c *Collector) queuePending() error {
 		traffic = append(traffic, t)
 	}
 	sort.Slice(traffic, func(i, j int) bool { return traffic[i].UUID < traffic[j].UUID })
-	b, err := newBatch(traffic)
-	if err != nil {
-		return err
-	}
-	before := len(c.outbox.files)
-	err = c.outbox.append(b)
-	if len(c.outbox.files) > before {
-		// Even if the directory fsync failed, the file is now the owner of
-		// this sample. drain will not send until the directory is synced.
+	queued, err := c.QueueTraffic(traffic)
+	if queued {
 		c.pending = map[string]client.TrafficStat{}
 	}
 	return err
 }
 
+// QueueTraffic stores one immutable batch from a runtime before its counters
+// are reset or discarded. A published file owns the sample even if syncing
+// the directory fails. drain retries the sync before sending it.
+func (c *Collector) QueueTraffic(traffic []client.TrafficStat) (queued bool, err error) {
+	b, err := newBatch(traffic)
+	if err != nil {
+		return false, err
+	}
+	c.outboxMu.Lock()
+	defer c.outboxMu.Unlock()
+	before := len(c.outbox.files)
+	err = c.outbox.append(b)
+	return len(c.outbox.files) > before, err
+}
+
 func (c *Collector) drain(ctx context.Context) error {
-	if len(c.outbox.files) == 0 {
-		return nil
-	}
-	if err := syncDir(c.outbox.dir); err != nil {
-		return fmt.Errorf("sync outbox: %w", err)
-	}
-	for len(c.outbox.files) > 0 {
-		b, err := c.outbox.read(c.outbox.files[0])
-		if err != nil {
+	for {
+		b, err := c.nextBatch()
+		if err != nil || b.ID == "" {
 			return err
 		}
 		if err := c.apiClient.SendStats(ctx, b.ID, b.Traffic, nil, nil); err != nil {
 			return err
 		}
-		if err := c.outbox.removeFirst(); err != nil {
+		c.outboxMu.Lock()
+		err = c.outbox.removeFirst()
+		c.outboxMu.Unlock()
+		if err != nil {
 			return err
 		}
 	}
-	return nil
+}
+
+func (c *Collector) nextBatch() (batch, error) {
+	c.outboxMu.Lock()
+	defer c.outboxMu.Unlock()
+	if len(c.outbox.files) == 0 {
+		return batch{}, nil
+	}
+	if err := syncDir(c.outbox.dir); err != nil {
+		return batch{}, fmt.Errorf("sync outbox: %w", err)
+	}
+	return c.outbox.read(c.outbox.files[0])
 }
 
 func (c *Collector) collectOnlineIPs(ctx context.Context) (map[string][]client.OnlineIP, error) {

@@ -28,12 +28,13 @@ type Hysteria2User struct {
 
 // Hysteria2Config represents the Hysteria2 server configuration.
 type Hysteria2Config struct {
-	Listen    string              `json:"listen"`
-	TLS       Hysteria2TLS        `json:"tls"`
-	Auth      *Hysteria2Auth      `json:"auth,omitempty"`
-	Users     []Hysteria2User     `json:"users,omitempty"`
-	Bandwidth *Hysteria2Bandwidth `json:"bandwidth,omitempty"`
-	ACL       *Hysteria2ACL       `json:"acl,omitempty"`
+	Listen    string                 `json:"listen"`
+	TLS       Hysteria2TLS           `json:"tls"`
+	Auth      *Hysteria2Auth         `json:"auth,omitempty"`
+	Users     []Hysteria2User        `json:"users,omitempty"`
+	Bandwidth *Hysteria2Bandwidth    `json:"bandwidth,omitempty"`
+	ACL       *Hysteria2ACL          `json:"acl,omitempty"`
+	Traffic   *Hysteria2TrafficStats `json:"trafficStats,omitempty"`
 }
 
 type Hysteria2ACL struct {

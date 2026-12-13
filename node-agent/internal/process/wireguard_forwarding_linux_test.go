@@ -85,6 +85,17 @@ func TestWireGuardForwardsIPv4(t *testing.T) {
 	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
 		output, err = exec.Command("ip", "netns", "exec", "wg-client", "curl", "--noproxy", "*", "-fsS", "--max-time", "2", "http://192.0.2.2:8080").CombinedOutput()
 		if err == nil && strings.TrimSpace(string(output)) == "wireguard-ipv4-ok" {
+			peers, err := manager.PeerTraffic(t.Context())
+			if err != nil || peers[clientPublic].Upload == 0 || peers[clientPublic].Download == 0 {
+				t.Fatalf("missing transfer counters for the active peer: %v", err)
+			}
+			if err := manager.RemovePeer(clientPublic); err != nil {
+				t.Fatal(err)
+			}
+			peers, err = manager.PeerTraffic(t.Context())
+			if err != nil || len(peers) != 0 {
+				t.Fatalf("removed peer still has active counters: %v", err)
+			}
 			return
 		}
 		time.Sleep(100 * time.Millisecond)

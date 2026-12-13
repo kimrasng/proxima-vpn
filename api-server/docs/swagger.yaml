@@ -3653,7 +3653,7 @@ paths:
   /user/connection-options:
     get:
       description: Lists applied, permitted routes for the authenticated subscriber.
-        These connection methods require a plan without speed or traffic limits.
+        Traffic-limited plans require a metered route. Speed-limited plans are unavailable.
       produces:
       - application/json
       responses:

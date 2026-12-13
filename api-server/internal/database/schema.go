@@ -330,6 +330,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) (migrateErr error) {
 		`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS config_hash TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS xray_running BOOLEAN NOT NULL DEFAULT false`,
 		`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS applied_inbounds JSONB NOT NULL DEFAULT '{}'::jsonb`,
+		`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS metered_inbounds JSONB NOT NULL DEFAULT '{}'::jsonb`,
 		// Keeps the retention sweeps (scheduler/retention.go) off full scans.
 		`CREATE INDEX IF NOT EXISTS idx_traffic_logs_created_at ON traffic_logs(created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_node_metrics_history_recorded_at ON node_metrics_history(recorded_at)`,

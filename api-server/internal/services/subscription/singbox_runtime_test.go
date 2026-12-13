@@ -29,6 +29,14 @@ import (
 // This opt-in Linux proof uses production API/agent executables, actual patched
 // runtimes, a private network/mount namespace, its own database and Redis.
 func TestSingboxHysteriaRealAgentLifecycle(t *testing.T) {
+	testSingboxHysteriaRealAgent(t, false)
+}
+
+func TestHysteria2RealAgentTrafficQuota(t *testing.T) {
+	testSingboxHysteriaRealAgent(t, true)
+}
+
+func testSingboxHysteriaRealAgent(t *testing.T, metered bool) {
 	binaries := os.Getenv("HISTORY_LIVE_BINARIES")
 	if binaries == "" {
 		t.Skip("HISTORY_LIVE_BINARIES enables real Linux lifecycle proof")
@@ -143,6 +151,11 @@ func TestSingboxHysteriaRealAgentLifecycle(t *testing.T) {
 	execSQL(`INSERT INTO devices(id,user_id,name,xray_uuid) VALUES($1,$2,'Live client',$3)`, device, user, credential)
 	execSQL(`INSERT INTO node_chains(id,name,exit_node_id,exit_port,transport,health) VALUES($1,'History live',$2,24443,'udp','healthy')`, chain, node)
 	execSQL(`INSERT INTO node_group_chains(node_group_id,chain_id) VALUES($1,$2)`, group, chain)
+	const quotaPayload = "hysteria-quota-proof"
+	const quota = 713 + 2*len(quotaPayload)
+	if metered {
+		execSQL(`UPDATE plans SET traffic_limit=$2 WHERE id=$1`, plan, quota)
+	}
 	redisPort, apiPort := historyLivePort(t), historyLivePort(t)
 	redis := historyLiveStart(t, dir, "redis", nil, "redis-server", "--bind", "127.0.0.1", "--port", fmt.Sprint(redisPort), "--save", "", "--appendonly", "no", "--dir", dir)
 	redis.wait(t, ctx, 0, "Ready to accept connections")
@@ -239,6 +252,18 @@ func TestSingboxHysteriaRealAgentLifecycle(t *testing.T) {
 		}
 	}
 	initial := waitState(mark, "off")
+	if metered {
+		for heartbeat := mark; ; {
+			heartbeat = api.wait(t, ctx, heartbeat, "POST | "+nodePath+"/heartbeat")
+			var ready bool
+			if err := pool.QueryRow(ctx, `SELECT metered_inbounds <> '{}'::jsonb FROM nodes WHERE id=$1`, node).Scan(&ready); err != nil {
+				t.Fatal(err)
+			}
+			if ready {
+				break
+			}
+		}
+	}
 	var initialDigest, finalDigest services.ConfigDigest
 	historyLiveJSON(t, base, "GET", nodePath+"/config/digest", "", nodeKey, nil, 200, &initialDigest)
 	var profile struct {
@@ -294,6 +319,36 @@ func TestSingboxHysteriaRealAgentLifecycle(t *testing.T) {
 		if err := conn.SetDeadline(time.Time{}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if metered {
+		statsMark, agentMark := api.mark(), agent.mark()
+		payload(quotaPayload)
+		for {
+			statsMark = api.wait(t, ctx, statsMark, "POST | "+nodePath+"/stats")
+			var used int
+			if err := pool.QueryRow(ctx, `SELECT traffic_used FROM users WHERE id=$1`, user).Scan(&used); err != nil {
+				t.Fatal(err)
+			}
+			if used != 713 {
+				if used != quota {
+					t.Fatalf("the metered payload was not charged once in each direction: got %d want %d", used, quota)
+				}
+				break
+			}
+		}
+		historyLiveJSON(t, base, "GET", "/sub/"+subToken+"/"+device+"?format=singbox", "", "", nil, 403, nil)
+		agent.wait(t, ctx, agentMark, "[hysteria2] process exited")
+		if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write([]byte(quotaPayload)); err == nil {
+			got := make([]byte, len(quotaPayload))
+			if _, err := io.ReadFull(conn, got); err == nil {
+				t.Fatal("the open Hysteria2 connection can still forward traffic after quota revocation")
+			}
+		}
+		t.Logf("LIVE_HYSTERIA_QUOTA_PASS usage=%d", quota)
+		return
 	}
 	payload("before-enable")
 	toggle := func(enabled bool, state string) map[string]any {

@@ -128,7 +128,7 @@ func TestOutboxRejectsCorruptFileAndEnforcesBound(t *testing.T) {
 	}
 	c = collectorForTest(t, dir, "http://localhost")
 	c.outbox.bytes = maxOutboxBytes - maxBatchBytes + 1
-	if c.hasCapacity() {
+	if c.HasCapacity() {
 		t.Fatal("expected pre-poll capacity limit")
 	}
 	c.outbox.bytes = maxOutboxBytes
