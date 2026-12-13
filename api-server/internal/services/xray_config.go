@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -439,6 +440,14 @@ func (s *XrayConfigService) generate(ctx context.Context, nodeID string) ([]byte
 		}
 	} else {
 		inbounds = append(inbounds, s.buildLegacyInbounds(nodePort, vlessClients, vmessClients, trojanClients, realityPrivateKey, realityShortID, tlsCertFile, tlsKeyFile, ssPassword)...)
+	}
+
+	// Native WireGuard and Hysteria2 enforce their own plan rates. An Exit
+	// dedicated to them must not open a VLESS port just because a plan has a cap.
+	if len(dbInbounds) > 0 && !slices.ContainsFunc(dbInbounds, func(ib inboundRow) bool {
+		return ib.Protocol != "wireguard" && ib.Protocol != "hysteria2"
+	}) {
+		tierVless, deviceRates = nil, nil
 	}
 
 	// Append one dedicated VLESS Reality inbound per speed tier. Iterate in a

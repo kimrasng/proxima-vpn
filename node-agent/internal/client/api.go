@@ -89,6 +89,7 @@ type HeartbeatPayload struct {
 	XrayRunning     bool              `json:"xray_running"`
 	AppliedInbounds map[string]string `json:"applied_inbounds,omitempty"`
 	MeteredInbounds map[string]string `json:"metered_inbounds,omitempty"`
+	ShapedInbounds  map[string]string `json:"shaped_inbounds,omitempty"`
 	// Reports whether tc shaping is in force. Without this a node that cannot
 	// run tc serves speed-limited users at full rate and nothing says so.
 	ShapingMode  string `json:"shaping_mode,omitempty"`
@@ -117,6 +118,7 @@ type NodeStatus struct {
 	XrayRunning       bool
 	AppliedInbounds   map[string]string
 	MeteredInbounds   map[string]string
+	ShapedInbounds    map[string]string
 	ShapingOK         bool
 	ShapingTiers      int
 	ShapingError      string
@@ -283,6 +285,7 @@ func (c *APIClient) SendHeartbeatWithClosures(ctx context.Context, cpu, memory, 
 		XrayRunning:     status.XrayRunning,
 		AppliedInbounds: status.AppliedInbounds,
 		MeteredInbounds: status.MeteredInbounds,
+		ShapedInbounds:  status.ShapedInbounds,
 		ShapingMode:     status.ShapingMode,
 		ShapingOK:       status.ShapingOK,
 		ShapingTiers:    status.ShapingTiers,
@@ -411,12 +414,13 @@ type WireGuardPeer struct {
 	AllowedIPs string `json:"allowed_ips"`
 	UUID       string `json:"xray_uuid,omitempty"`
 	Metered    bool   `json:"metered,omitempty"`
+	SpeedMbps  int    `json:"speed_mbps,omitempty"`
 }
 
 // GetWireGuardPeers fetches the current set of eligible WireGuard peers from
 // the server.
-func (c *APIClient) GetWireGuardPeers(ctx context.Context, meteringReady bool) ([]WireGuardPeer, error) {
-	url := fmt.Sprintf("%s/api/v1/nodes/%s/wireguard/peers?metering_ready=%t", c.serverURL, c.nodeID, meteringReady)
+func (c *APIClient) GetWireGuardPeers(ctx context.Context, meteringReady, shapingReady bool) ([]WireGuardPeer, error) {
+	url := fmt.Sprintf("%s/api/v1/nodes/%s/wireguard/peers?metering_ready=%t&shaping_ready=%t", c.serverURL, c.nodeID, meteringReady, shapingReady)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create wireguard peers request: %w", err)
@@ -525,14 +529,15 @@ func (c *APIClient) GetExitRules(ctx context.Context) ([]nodeprov.ExitRule, erro
 }
 
 type Hysteria2User struct {
-	UUID    string `json:"xray_uuid"`
-	Metered bool   `json:"metered,omitempty"`
+	UUID      string `json:"xray_uuid"`
+	Metered   bool   `json:"metered,omitempty"`
+	SpeedMbps int    `json:"speed_mbps,omitempty"`
 }
 
 // GetHysteria2Users fetches the current devices eligible to
 // authenticate against this node's Hysteria2 server.
-func (c *APIClient) GetHysteria2Users(ctx context.Context, meteringReady bool) ([]Hysteria2User, error) {
-	url := fmt.Sprintf("%s/api/v1/nodes/%s/hysteria2/users?metering_ready=%t", c.serverURL, c.nodeID, meteringReady)
+func (c *APIClient) GetHysteria2Users(ctx context.Context, meteringReady, shapingReady bool) ([]Hysteria2User, error) {
+	url := fmt.Sprintf("%s/api/v1/nodes/%s/hysteria2/users?metering_ready=%t&shaping_ready=%t", c.serverURL, c.nodeID, meteringReady, shapingReady)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create hysteria2 users request: %w", err)

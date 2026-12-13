@@ -84,6 +84,7 @@ type subscriptionNode struct {
 	DeviceBandwidthReady  bool
 	AppliedInbounds       map[string]string
 	MeteredInbounds       map[string]string
+	ShapedInbounds        map[string]string
 	WireGuardInbound      auxiliaryInbound
 	Hysteria2Inbound      auxiliaryInbound
 	// Tags are the exit's; a relayed chain still leaves the internet from its
@@ -199,7 +200,7 @@ func (h *SubscriptionHandler) subscriptionNodes(ctx context.Context, planID, lan
 		        COALESCE(n.config_hash, ''), COALESCE(n.xray_running, false),
 		        COALESCE(n.last_seen >= NOW() - INTERVAL '40 seconds', false),
                COALESCE(n.shaping_ok,false) AND n.shaping_mode = 'device_global_v1',
-		        n.applied_inbounds, n.metered_inbounds, COALESCE(wgib.id::text, ''), wgib.settings,
+		        n.applied_inbounds, n.metered_inbounds, n.shaped_inbounds, COALESCE(wgib.id::text, ''), wgib.settings,
 		        COALESCE(hy2ib.id::text, ''), hy2ib.settings, n.tags
 		 FROM node_chains c
 		 JOIN node_group_chains ngc ON ngc.chain_id = c.id
@@ -272,7 +273,7 @@ func (h *SubscriptionHandler) subscriptionNodes(ctx context.Context, planID, lan
 			&node.EntryHost, &node.EntryPort, &node.ChainExitPort, &node.ChainTransport,
 			&node.RealityPorts, &node.RealitySNI, &node.RealityStatus,
 			&node.ConfigHash, &node.XrayRunning, &node.HeartbeatFresh, &node.DeviceBandwidthReady,
-			&node.AppliedInbounds, &node.MeteredInbounds, &node.WireGuardInbound.ID, &node.WireGuardInbound.Settings,
+			&node.AppliedInbounds, &node.MeteredInbounds, &node.ShapedInbounds, &node.WireGuardInbound.ID, &node.WireGuardInbound.Settings,
 			&node.Hysteria2Inbound.ID, &node.Hysteria2Inbound.Settings, &node.Tags,
 		); err != nil {
 			return nil, err
@@ -388,11 +389,10 @@ func (h *SubscriptionHandler) renderDeviceSubscription(c *fiber.Ctx, ctx context
 	case formatSingbox:
 		var nodeInfos []subscription.NodeInfo
 		if protocol == "hysteria2" {
-			if auxiliaryPlanEligible(user) {
-				for _, node := range nodes {
-					if info, ok := node.auxiliaryEndpoint("hysteria2", user.TrafficLimit != nil); ok {
-						nodeInfos = append(nodeInfos, info)
-					}
+			limits := user.auxiliaryLimits()
+			for _, node := range nodes {
+				if info, ok := node.auxiliaryEndpoint("hysteria2", limits); ok {
+					nodeInfos = append(nodeInfos, info)
 				}
 			}
 		} else {

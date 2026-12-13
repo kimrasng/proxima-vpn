@@ -29,14 +29,19 @@ import (
 // This opt-in Linux proof uses production API/agent executables, actual patched
 // runtimes, a private network/mount namespace, its own database and Redis.
 func TestSingboxHysteriaRealAgentLifecycle(t *testing.T) {
-	testSingboxHysteriaRealAgent(t, false)
+	testSingboxHysteriaRealAgent(t, "history")
 }
 
 func TestHysteria2RealAgentTrafficQuota(t *testing.T) {
-	testSingboxHysteriaRealAgent(t, true)
+	testSingboxHysteriaRealAgent(t, "quota")
 }
 
-func testSingboxHysteriaRealAgent(t *testing.T, metered bool) {
+func TestHysteria2RealAgentSpeedLimit(t *testing.T) {
+	testSingboxHysteriaRealAgent(t, "speed")
+}
+
+func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
+	metered, shaped := scenario == "quota", scenario == "speed"
 	binaries := os.Getenv("HISTORY_LIVE_BINARIES")
 	if binaries == "" {
 		t.Skip("HISTORY_LIVE_BINARIES enables real Linux lifecycle proof")
@@ -228,10 +233,18 @@ func testSingboxHysteriaRealAgent(t *testing.T, metered bool) {
 	if len(historyConfig.Bindings) != 1 || historyConfig.Bindings[0].CredentialRef != oldRef {
 		t.Fatal("unrelated runtime removal rotated retained Hysteria credential")
 	}
+	if shaped {
+		execSQL(`UPDATE plans SET speed_limit=1 WHERE id=$1`, plan)
+	}
 	historyLiveWrite(t, dir+"/etc/node-agent/config.json", map[string]any{"server_url": fmt.Sprintf("http://169.254.219.1:%d", apiPort), "node_id": node, "api_key": nodeKey})
 	mark := api.mark()
 	agent := historyLiveStart(t, dir, "agent", nil, "ip", "netns", "exec", ns, "unshare", "--mount", "--propagation", "private", "sh", "-c",
 		`mount --bind "$1/bin" /usr/local/bin && mount --bind "$1/etc" /etc && exec "$2" run --config /etc/node-agent/config.json`, "history-agent", dir, filepath.Join(binaries, "node-agent"))
+	if shaped {
+		startup, stop := context.WithTimeout(ctx, 45*time.Second)
+		defer stop()
+		agent.wait(t, startup, 0, "server up and running")
+	}
 	readControl := func() map[string]any {
 		t.Helper()
 		var out map[string]any
@@ -252,11 +265,11 @@ func testSingboxHysteriaRealAgent(t *testing.T, metered bool) {
 		}
 	}
 	initial := waitState(mark, "off")
-	if metered {
+	if metered || shaped {
 		for heartbeat := mark; ; {
 			heartbeat = api.wait(t, ctx, heartbeat, "POST | "+nodePath+"/heartbeat")
 			var ready bool
-			if err := pool.QueryRow(ctx, `SELECT metered_inbounds <> '{}'::jsonb FROM nodes WHERE id=$1`, node).Scan(&ready); err != nil {
+			if err := pool.QueryRow(ctx, `SELECT CASE WHEN $2 THEN shaped_inbounds ELSE metered_inbounds END <> '{}'::jsonb FROM nodes WHERE id=$1`, node, shaped).Scan(&ready); err != nil {
 				t.Fatal(err)
 			}
 			if ready {
@@ -264,29 +277,40 @@ func testSingboxHysteriaRealAgent(t *testing.T, metered bool) {
 			}
 		}
 	}
-	var initialDigest, finalDigest services.ConfigDigest
-	historyLiveJSON(t, base, "GET", nodePath+"/config/digest", "", nodeKey, nil, 200, &initialDigest)
-	var profile struct {
-		Outbounds []struct {
-			Type     string `json:"type"`
-			Server   string `json:"server"`
-			Port     int    `json:"server_port"`
-			Password string `json:"password"`
-		} `json:"outbounds"`
-	}
-	historyLiveJSON(t, base, "GET", "/sub/"+subToken+"/"+device+"?format=singbox", "", "", nil, 200, &profile)
-	auth := ""
-	for _, out := range profile.Outbounds {
-		if out.Type == "hysteria2" {
-			auth = out.Password
+	if shaped {
+		historyLiveJSON(t, base, "GET", nodePath+"/connection-history/config", "", nodeKey, nil, 200, &historyConfig)
+		if len(historyConfig.Bindings) != 1 || historyConfig.Bindings[0].Label != credential {
+			t.Fatal("the shaped Hysteria2 device is missing its history binding")
 		}
 	}
-	if auth != credential+":"+credential {
-		t.Fatal("public profile omitted or mismatched userpass")
+	var initialDigest, finalDigest services.ConfigDigest
+	historyLiveJSON(t, base, "GET", nodePath+"/config/digest", "", nodeKey, nil, 200, &initialDigest)
+	auth := credential + ":" + credential
+	if !shaped {
+		var profile struct {
+			Outbounds []struct {
+				Type     string `json:"type"`
+				Password string `json:"password"`
+			} `json:"outbounds"`
+		}
+		historyLiveJSON(t, base, "GET", "/sub/"+subToken+"/"+device+"?format=singbox", "", "", nil, 200, &profile)
+		found := false
+		for _, out := range profile.Outbounds {
+			if out.Type == "hysteria2" && out.Password == auth {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("public profile omitted or mismatched userpass")
+		}
 	}
 	historyLiveWrite(t, dir+"/client.json", map[string]any{"server": "127.0.0.1:24443", "auth": auth, "tls": map[string]any{"insecure": true}, "socks5": map[string]any{"listen": "0.0.0.0:20801"}})
 	hyClient := historyLiveStart(t, dir, "client", nil, "ip", "netns", "exec", ns, filepath.Join(binaries, "hysteria"), "client", "--config", dir+"/client.json")
 	hyClient.wait(t, ctx, 0, "SOCKS5 server listening")
+	if shaped {
+		verifyHysteriaLiveSpeed(t, "169.254.219.2:20801")
+		return
+	}
 	echo, err := net.Listen("tcp", "169.254.219.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -441,4 +465,94 @@ func testSingboxHysteriaRealAgent(t *testing.T, metered bool) {
 		toggle(false, "off")
 		historyLiveBrowserHandoff(t, ctx, pool, api, binaries, dir, base, node, group, user, device, token, handoff)
 	}
+}
+
+func verifyHysteriaLiveSpeed(t *testing.T, socksAddress string) {
+	t.Helper()
+	const connections = 2
+	payload := make([]byte, 512<<10)
+	measure := func(upload bool) float64 {
+		t.Helper()
+		listener, err := net.Listen("tcp", "169.254.219.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = listener.Close() }()
+		serverDone := make(chan error, connections)
+		for range connections {
+			go func() {
+				target, err := listener.Accept()
+				if err != nil {
+					serverDone <- err
+					return
+				}
+				defer func() { _ = target.Close() }()
+				if err := target.SetDeadline(time.Now().Add(25 * time.Second)); err != nil {
+					serverDone <- err
+					return
+				}
+				if upload {
+					if _, err := io.CopyN(io.Discard, target, int64(len(payload))); err != nil {
+						serverDone <- err
+						return
+					}
+					_, err = target.Write([]byte{1})
+				} else {
+					if _, err := io.ReadFull(target, make([]byte, 1)); err != nil {
+						serverDone <- err
+						return
+					}
+					_, err = io.Copy(target, bytes.NewReader(payload))
+				}
+				serverDone <- err
+			}()
+		}
+		clients := make([]net.Conn, connections)
+		for i := range clients {
+			client := historyLiveSOCKS(t, socksAddress, listener.Addr().String())
+			defer func() { _ = client.Close() }()
+			if err := client.SetDeadline(time.Now().Add(25 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			clients[i] = client
+		}
+		clientDone := make(chan error, connections)
+		started := time.Now()
+		for _, client := range clients {
+			go func() {
+				if upload {
+					if _, err := io.Copy(client, bytes.NewReader(payload)); err != nil {
+						clientDone <- err
+						return
+					}
+					_, err := io.ReadFull(client, make([]byte, 1))
+					clientDone <- err
+					return
+				}
+				if _, err := client.Write([]byte{1}); err != nil {
+					clientDone <- err
+					return
+				}
+				_, err := io.CopyN(io.Discard, client, int64(len(payload)))
+				clientDone <- err
+			}()
+		}
+		for range connections {
+			if err := <-clientDone; err != nil {
+				t.Fatal(err)
+			}
+		}
+		bitsPerSecond := float64(len(payload)*connections*8) / time.Since(started).Seconds()
+		for range connections {
+			if err := <-serverDone; err != nil {
+				t.Fatal(err)
+			}
+		}
+		return bitsPerSecond
+	}
+	upload, download := measure(true), measure(false)
+	if upload < 650_000 || upload > 1_250_000 || download < 650_000 || download > 1_250_000 {
+		t.Fatalf("1 Mbps across two Hysteria2 connections: upload %.0f bps, download %.0f bps", upload, download)
+	}
+	t.Logf("LIVE_HYSTERIA_SPEED_PASS upload=%.0f download=%.0f connections=%d", upload, download, connections)
 }

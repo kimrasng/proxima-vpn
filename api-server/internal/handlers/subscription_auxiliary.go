@@ -25,11 +25,16 @@ func (i auxiliaryInbound) applied(protocol string, port int, tlsDomain string, h
 	return err == nil && hashes[i.ID] == expected
 }
 
-func auxiliaryPlanEligible(user subscriptionUser) bool {
-	return user.SpeedLimit == nil || *user.SpeedLimit <= 0
+type auxiliaryPlanLimits struct {
+	traffic bool
+	speed   bool
 }
 
-func (n subscriptionNode) auxiliaryEndpoint(protocol string, requiresMetering bool) (subscription.NodeInfo, bool) {
+func (u subscriptionUser) auxiliaryLimits() auxiliaryPlanLimits {
+	return auxiliaryPlanLimits{traffic: u.TrafficLimit != nil, speed: u.SpeedLimit != nil && *u.SpeedLimit > 0}
+}
+
+func (n subscriptionNode) auxiliaryEndpoint(protocol string, limits auxiliaryPlanLimits) (subscription.NodeInfo, bool) {
 	var inbound auxiliaryInbound
 	var port *int
 	var serverName string
@@ -55,7 +60,9 @@ func (n subscriptionNode) auxiliaryEndpoint(protocol string, requiresMetering bo
 	if port == nil || n.Status != "online" || !n.HeartbeatFresh || !inbound.applied(protocol, *port, serverName, n.AppliedInbounds) {
 		return subscription.NodeInfo{}, false
 	}
-	if requiresMetering && n.MeteredInbounds[inbound.ID] != n.AppliedInbounds[inbound.ID] {
+	appliedHash := n.AppliedInbounds[inbound.ID]
+	if (limits.traffic && n.MeteredInbounds[inbound.ID] != appliedHash) ||
+		(limits.speed && n.ShapedInbounds[inbound.ID] != appliedHash) {
 		return subscription.NodeInfo{}, false
 	}
 	host := n.dialHost()
@@ -92,7 +99,7 @@ type connectionOptionsResponse struct {
 	Hysteria2 bool                   `json:"hysteria2"`
 }
 
-func (h *SubscriptionHandler) connectionOptionsNodes(c *fiber.Ctx) ([]subscriptionNode, bool, error) {
+func (h *SubscriptionHandler) connectionOptionsNodes(c *fiber.Ctx) ([]subscriptionNode, auxiliaryPlanLimits, error) {
 	userID := c.Locals("user_id").(string)
 	var user subscriptionUser
 	err := h.db.QueryRow(c.UserContext(), `SELECT COALESCE(u.plan_id::text, ''), u.is_active, u.status, u.traffic_used,
@@ -100,20 +107,20 @@ func (h *SubscriptionHandler) connectionOptionsNodes(c *fiber.Ctx) ([]subscripti
 		FROM users u LEFT JOIN plans p ON p.id = u.plan_id WHERE u.id = $1`, userID).Scan(
 		&user.PlanID, &user.IsActive, &user.Status, &user.TrafficUsed, &user.TrafficLimit, &user.SpeedLimit, &user.PlanExpiresAt, &user.Language)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, false, nil
+		return nil, auxiliaryPlanLimits{}, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, auxiliaryPlanLimits{}, err
 	}
-	if status, _ := subscriptionEligibility(user); status != 0 || !auxiliaryPlanEligible(user) {
-		return nil, false, nil
+	if status, _ := subscriptionEligibility(user); status != 0 {
+		return nil, auxiliaryPlanLimits{}, nil
 	}
 	nodes, err := h.subscriptionNodes(c.UserContext(), user.PlanID, user.Language)
-	return nodes, user.TrafficLimit != nil, err
+	return nodes, user.auxiliaryLimits(), err
 }
 
 // @Summary List available native WireGuard routes and sing-box Hysteria2 support
-// @Description Lists applied, permitted routes for the authenticated subscriber. Traffic-limited plans require a metered route. Speed-limited plans are unavailable.
+// @Description Lists applied, permitted routes for the authenticated subscriber. Routes must support the plan's traffic allowance and per-device speed limit.
 // @Tags user-portal
 // @Produce json
 // @Success 200 {object} connectionOptionsResponse
@@ -121,16 +128,16 @@ func (h *SubscriptionHandler) connectionOptionsNodes(c *fiber.Ctx) ([]subscripti
 // @Security BearerAuth
 // @Router /user/connection-options [get]
 func (h *SubscriptionHandler) ConnectionOptions(c *fiber.Ctx) error {
-	nodes, requiresMetering, err := h.connectionOptionsNodes(c)
+	nodes, limits, err := h.connectionOptionsNodes(c)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to fetch connection options"})
 	}
 	options := connectionOptionsResponse{WireGuard: []wireGuardRouteOption{}}
 	for _, node := range nodes {
-		if _, ok := node.auxiliaryEndpoint("wireguard", requiresMetering); ok {
+		if _, ok := node.auxiliaryEndpoint("wireguard", limits); ok {
 			options.WireGuard = append(options.WireGuard, wireGuardRouteOption{ID: node.RouteID, Name: node.Name})
 		}
-		if _, ok := node.auxiliaryEndpoint("hysteria2", requiresMetering); ok {
+		if _, ok := node.auxiliaryEndpoint("hysteria2", limits); ok {
 			options.Hysteria2 = true
 		}
 	}
@@ -168,7 +175,7 @@ func (h *SubscriptionHandler) WireGuardProfile(c *fiber.Ctx) error {
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to read wireguard device"})
 	}
-	nodes, requiresMetering, err := h.connectionOptionsNodes(c)
+	nodes, limits, err := h.connectionOptionsNodes(c)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to fetch connection options"})
 	}
@@ -176,7 +183,7 @@ func (h *SubscriptionHandler) WireGuardProfile(c *fiber.Ctx) error {
 		if node.RouteID != routeID.String() {
 			continue
 		}
-		info, ok := node.auxiliaryEndpoint("wireguard", requiresMetering)
+		info, ok := node.auxiliaryEndpoint("wireguard", limits)
 		if !ok {
 			break
 		}

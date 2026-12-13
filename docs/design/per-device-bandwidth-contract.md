@@ -1,6 +1,23 @@
 # Per-device bandwidth implementation contract
 
-## Confirmed behavior
+## Current node-local enforcement
+
+Each Exit applies the plan speed per registered device and direction. Sessions
+using one device on one Exit share that direction's budget. A device connected
+to two Exits has a separate budget on each Exit.
+
+- VLESS and Hysteria2 use the shared local token bucket. In Hysteria2 the
+  authenticated device's TCP and UDP payloads share the same directional budgets.
+- WireGuard applies a bidirectional nftables policer to each dedicated peer's
+  tunnel IPv4 address. It measures inner IP packets and drops excess traffic.
+- The portal exposes restricted plans on a WireGuard or Hysteria2 route after
+  a current agent heartbeat acknowledges the applicable controls. Hysteria2
+  requires a runtime that advertises `device-bandwidth-v1` through
+  `hysteria device-bandwidth-capabilities` and an Exit dedicated to its device
+  budget. On legacy mixed Exits that also serve VLESS, speed-limited plans use
+  the VLESS budget.
+
+## Earlier central-permit contract
 
 The administrator selected per-registered-device maximum speed. Upload and download each have their own maximum N Mbps. All sessions and all Exits carrying the same registered credential identity share that direction's central budget. Separate devices do not share a tier cap.
 

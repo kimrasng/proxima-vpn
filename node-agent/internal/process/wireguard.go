@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -70,6 +71,7 @@ type WireGuardManager struct {
 	privateKey    string
 	mu            sync.Mutex
 	running       bool
+	speedLimits   map[netip.Addr]int
 }
 
 // NewWireGuardManager creates a new WireGuardManager instance.
@@ -109,6 +111,7 @@ func (m *WireGuardManager) Start() error {
 	}
 
 	m.running = true
+	m.speedLimits = nil
 	return nil
 }
 
@@ -131,6 +134,7 @@ func (m *WireGuardManager) Stop() error {
 	}
 
 	m.running = false
+	m.speedLimits = nil
 	return m.clearForwarding()
 }
 
@@ -161,6 +165,7 @@ add rule ip proxima_wireguard forward iifname %[1]q oifname %[1]q drop
 add rule ip proxima_wireguard forward iifname %[1]q ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } drop
 add rule ip proxima_wireguard forward oifname %[1]q ct state established,related accept
 add rule ip proxima_wireguard forward oifname %[1]q drop
+add chain ip proxima_wireguard speed_limit { type filter hook forward priority filter + 10; policy accept; }
 add chain ip proxima_wireguard postrouting { type nat hook postrouting priority srcnat; policy accept; }
 add rule ip proxima_wireguard postrouting iifname %[1]q oifname != %[1]q masquerade
 `, m.interfaceName)

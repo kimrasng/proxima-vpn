@@ -121,9 +121,6 @@ func (h *UserDeviceHandler) Create(c *fiber.Ctx) error {
 		if status, message := subscriptionEligibility(user); status != 0 {
 			return c.Status(status).JSON(fiber.Map{"error": message})
 		}
-		if !auxiliaryPlanEligible(user) {
-			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "wireguard profiles require a plan without a speed limit"})
-		}
 	}
 
 	var deviceCount int

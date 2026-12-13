@@ -101,6 +101,18 @@ func TestWireGuardPortalProfiles(t *testing.T) {
 	if peers := string(auxiliaryRequest(t, f.app, "GET", "/peers", "", 200)); peers != "[]" {
 		t.Fatal("a speed-limited plan was admitted to WireGuard")
 	}
+	if peers := string(auxiliaryRequest(t, f.app, "GET", "/peers?metering_ready=true&shaping_ready=false", "", 200)); peers != "[]" {
+		t.Fatal("an unshaped agent received a speed-limited WireGuard peer")
+	}
+	markAuxiliaryTestShaped(t, f)
+	auxiliaryRequest(t, f.app, "GET", profile, "", 200)
+	var speedPeers []wireGuardPeerEntry
+	if err := json.Unmarshal(auxiliaryRequest(t, f.app, "GET", "/peers?metering_ready=false&shaping_ready=true", "", 200), &speedPeers); err != nil {
+		t.Fatal(err)
+	}
+	if len(speedPeers) != 1 || speedPeers[0].SpeedMbps != 5 || speedPeers[0].Metered {
+		t.Fatalf("shaped agent expected one speed-limited WireGuard peer: %+v", speedPeers)
+	}
 	if _, err := f.pool.Exec(t.Context(), `UPDATE plans SET speed_limit = NULL WHERE id = $1`, f.planID); err != nil {
 		t.Fatal(err)
 	}
@@ -160,6 +172,22 @@ func TestHysteria2PortalProfileMatchesReadiness(t *testing.T) {
 	if _, err := f.pool.Exec(t.Context(), `UPDATE plans SET traffic_limit = NULL WHERE id = $1`, f.planID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.pool.Exec(t.Context(), `UPDATE plans SET speed_limit = 5 WHERE id = $1`, f.planID); err != nil {
+		t.Fatal(err)
+	}
+	auxiliaryRequest(t, f.app, "GET", profile, "", 503)
+	if users := string(auxiliaryRequest(t, f.app, "GET", "/hysteria2/users?metering_ready=true&shaping_ready=false", "", 200)); users != "[]" {
+		t.Fatal("an unshaped agent admitted a speed-limited Hysteria2 device")
+	}
+	markAuxiliaryTestShaped(t, f)
+	auxiliaryRequest(t, f.app, "GET", profile, "", 200)
+	var speedUsers []hysteria2UserEntry
+	if err := json.Unmarshal(auxiliaryRequest(t, f.app, "GET", "/hysteria2/users?metering_ready=false&shaping_ready=true", "", 200), &speedUsers); err != nil {
+		t.Fatal(err)
+	}
+	if len(speedUsers) != 1 || speedUsers[0].SpeedMbps != 5 || speedUsers[0].Metered {
+		t.Fatal("shaped agent expected one speed-limited Hysteria2 device")
+	}
 	if _, err := f.pool.Exec(t.Context(), `UPDATE nodes SET tls_domain = 'new.example.test' WHERE id = $1`, f.exitID); err != nil {
 		t.Fatal(err)
 	}
@@ -179,6 +207,13 @@ func setAuxiliaryTestQuota(t *testing.T, f subscriptionHTTPFixture) {
 func markAuxiliaryTestMetered(t *testing.T, f subscriptionHTTPFixture) {
 	t.Helper()
 	if _, err := f.pool.Exec(t.Context(), `UPDATE nodes SET metered_inbounds = applied_inbounds WHERE id = $1`, f.exitID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func markAuxiliaryTestShaped(t *testing.T, f subscriptionHTTPFixture) {
+	t.Helper()
+	if _, err := f.pool.Exec(t.Context(), `UPDATE nodes SET shaped_inbounds = applied_inbounds WHERE id = $1`, f.exitID); err != nil {
 		t.Fatal(err)
 	}
 }

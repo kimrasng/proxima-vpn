@@ -373,24 +373,17 @@ func (h *NodeAgentHandler) connectionHistoryBindings(ctx context.Context, nodeID
 		return []services.ConnectionHistoryBindingSpec{}, nil
 	}
 	type device struct {
-		id, user, name, email, uuid, publicKey string
-		eligible                               bool
+		id, user, name, email, uuid string
 	}
-	rows, err := h.db.Query(ctx, `SELECT d.id::text,d.user_id::text,d.name,u.email,d.xray_uuid,
- COALESCE(d.wg_public_key,''),
- EXISTS(SELECT 1 FROM plans p JOIN node_group_nodes ngn ON ngn.node_group_id=p.node_group_id
- WHERE p.id=u.plan_id AND ngn.node_id=$1 AND u.is_active AND u.status='active'
- AND (u.plan_expires_at IS NULL OR u.plan_expires_at>NOW())
- AND (p.traffic_limit IS NULL OR u.traffic_used<p.traffic_limit)
- AND (p.speed_limit IS NULL OR p.speed_limit<=0))
- FROM devices d JOIN users u ON u.id=d.user_id`, nodeID)
+	rows, err := h.db.Query(ctx, `SELECT d.id::text,d.user_id::text,d.name,u.email,d.xray_uuid
+ FROM devices d JOIN users u ON u.id=d.user_id`)
 	if err != nil {
 		return nil, err
 	}
 	devices := map[string]device{}
 	for rows.Next() {
 		var d device
-		if err := rows.Scan(&d.id, &d.user, &d.name, &d.email, &d.uuid, &d.publicKey, &d.eligible); err != nil {
+		if err := rows.Scan(&d.id, &d.user, &d.name, &d.email, &d.uuid); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -454,22 +447,48 @@ func (h *NodeAgentHandler) connectionHistoryBindings(ctx context.Context, nodeID
 			add("xray", ib.Tag, "shared_inbound", ib.Tag, ib.Settings.Method+"\x00"+ib.Settings.Password, nil)
 		}
 	}
-	var hysteria, wireguard bool
-	err = h.db.QueryRow(ctx, `SELECT
- EXISTS(SELECT 1 FROM inbounds WHERE node_id=$1 AND enabled AND protocol='hysteria2'),
- EXISTS(SELECT 1 FROM inbounds WHERE node_id=$1 AND enabled AND protocol='wireguard')`, nodeID).Scan(&hysteria, &wireguard)
+	// Use the same device selection as the credential endpoints. The heartbeat
+	// binds metering and shaping to the applied generation for this protocol.
+	rows, err = h.db.Query(ctx, `SELECT DISTINCT ON (ib.protocol) ib.protocol,
+ COALESCE(n.metered_inbounds->>ib.id::text = n.applied_inbounds->>ib.id::text, false),
+ COALESCE(n.shaped_inbounds->>ib.id::text = n.applied_inbounds->>ib.id::text, false)
+ FROM inbounds ib JOIN nodes n ON n.id=ib.node_id
+ WHERE ib.node_id=$1 AND ib.enabled AND ib.protocol IN ('hysteria2','wireguard')
+ ORDER BY ib.protocol, ib.created_at`, nodeID)
 	if err != nil {
 		return nil, err
 	}
-	for _, d := range devices {
-		if !d.eligible {
-			continue
-		}
-		if hysteria {
-			add("hysteria2", "hysteria2", "hysteria_auth_id", d.uuid, d.uuid, &d)
-		}
-		if wireguard && d.publicKey != "" {
-			add("wireguard", "wg0", "wg_public_key", d.publicKey, d.publicKey, &d)
+	type inboundPolicy struct {
+		Protocol        string
+		Metered, Shaped bool
+	}
+	policies, err := pgx.CollectRows(rows, pgx.RowToStructByPos[inboundPolicy])
+	if err != nil {
+		return nil, err
+	}
+	for _, policy := range policies {
+		admission := auxiliaryAdmission{legacy: !policy.Metered, metering: policy.Metered, shaping: policy.Shaped}
+		switch policy.Protocol {
+		case "hysteria2":
+			users, err := h.hysteria2Users(ctx, nodeID, admission)
+			if err != nil {
+				return nil, err
+			}
+			for _, user := range users {
+				if d, ok := devices[user.UUID]; ok {
+					add("hysteria2", "hysteria2", "hysteria_auth_id", d.uuid, d.uuid, &d)
+				}
+			}
+		case "wireguard":
+			peers, err := h.wireGuardPeers(ctx, nodeID, admission)
+			if err != nil {
+				return nil, err
+			}
+			for _, peer := range peers {
+				if d, ok := devices[peer.UUID]; ok {
+					add("wireguard", "wg0", "wg_public_key", peer.PublicKey, peer.PublicKey, &d)
+				}
+			}
 		}
 	}
 	// The legacy node-wide Hysteria password has no proven per-device owner.
@@ -489,6 +508,7 @@ type heartbeatRequest struct {
 	XrayRunning     bool              `json:"xray_running"`
 	AppliedInbounds map[string]string `json:"applied_inbounds"`
 	MeteredInbounds map[string]string `json:"metered_inbounds"`
+	ShapedInbounds  map[string]string `json:"shaped_inbounds"`
 	// A node that cannot run tc serves speed-limited users at full rate. It
 	// stays otherwise healthy, so the panel has to carry the bad news.
 	ShapingMode  string `json:"shaping_mode"`
@@ -536,6 +556,7 @@ func (h *NodeAgentHandler) Heartbeat(c *fiber.Ctx) error {
 		     config_hash = $8, xray_running = $9,
 		     applied_inbounds = CASE WHEN jsonb_typeof($17::jsonb) = 'object' THEN $17::jsonb ELSE '{}'::jsonb END,
 		     metered_inbounds = CASE WHEN jsonb_typeof($18::jsonb) = 'object' THEN $18::jsonb ELSE '{}'::jsonb END,
+		     shaped_inbounds = CASE WHEN jsonb_typeof($19::jsonb) = 'object' THEN $19::jsonb ELSE '{}'::jsonb END,
 		     shaping_ok = $10, shaping_tiers = $11, shaping_error = $12, shaping_mode = $14,
 		     policy_fingerprint = COALESCE(NULLIF($15, ''), policy_fingerprint),
 		     policy_error = CASE WHEN $15 = '' AND $16 = '' THEN policy_error ELSE NULLIF($16, '') END,
@@ -550,7 +571,7 @@ func (h *NodeAgentHandler) Heartbeat(c *fiber.Ctx) error {
 		req.NetworkIn, req.NetworkOut, req.XrayVersion,
 		req.ConfigHash, req.XrayRunning,
 		req.ShapingOK, req.ShapingTiers, req.ShapingError, nodeID, req.ShapingMode,
-		req.PolicyFingerprint, req.PolicyError, req.AppliedInbounds, req.MeteredInbounds,
+		req.PolicyFingerprint, req.PolicyError, req.AppliedInbounds, req.MeteredInbounds, req.ShapedInbounds,
 	)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
@@ -646,6 +667,20 @@ type wireGuardPeerEntry struct {
 	AllowedIPs string `json:"allowed_ips"`
 	UUID       string `json:"xray_uuid,omitempty"`
 	Metered    bool   `json:"metered,omitempty"`
+	SpeedMbps  int    `json:"speed_mbps,omitempty"`
+}
+
+type auxiliaryAdmission struct {
+	legacy, metering, shaping bool
+}
+
+func auxiliaryAdmissionRequest(c *fiber.Ctx) auxiliaryAdmission {
+	metering := c.Query("metering_ready")
+	return auxiliaryAdmission{
+		legacy:   metering == "",
+		metering: metering == "true",
+		shaping:  metering != "" && c.Query("shaping_ready") == "true",
+	}
 }
 
 const hasAuxiliaryRoute = `EXISTS (
@@ -662,22 +697,29 @@ const hasAuxiliaryRoute = `EXISTS (
 // address) that should currently be admitted on this node's wg0 interface.
 // The eligibility predicate mirrors XrayConfigService.GenerateConfig's active-
 // client join (services/xray_config.go) so WireGuard access is revoked on the
-// same conditions - suspension, expiry, traffic limit - as every other
-// protocol. Speed-limited plans are excluded entirely (not just routed
-// elsewhere, as xray_config.go does with a dedicated tc-shaped VLESS port)
-// because WireGuard has no equivalent shaping hook; letting them through
-// would bypass their speed cap. The node-agent polls this and diffs against
-// what it last applied (see inboundsPollLoop/syncWireGuardPeers in
-// node-agent/cmd/main.go).
+// same conditions as every other protocol. Agents that can enforce a speed
+// limit also receive dedicated WireGuard peers with their plan rate.
 // Older agents omit metering_ready and continue using the legacy peer contract.
 func (h *NodeAgentHandler) GetWireGuardPeers(c *fiber.Ctx) error {
 	nodeID := c.Locals("node_id").(string)
-	metering := c.Query("metering_ready")
+	admission := auxiliaryAdmissionRequest(c)
+	peers, err := h.wireGuardPeers(c.UserContext(), nodeID, admission)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to fetch wireguard peers"})
+	}
+	if admission.legacy {
+		for i := range peers {
+			peers[i].UUID, peers[i].Metered = "", false
+		}
+	}
+	return c.JSON(peers)
+}
 
+func (h *NodeAgentHandler) wireGuardPeers(ctx context.Context, nodeID string, admission auxiliaryAdmission) ([]wireGuardPeerEntry, error) {
 	rows, err := h.db.Query(
-		context.Background(),
-		`SELECT d.wg_public_key, d.wg_address, CASE WHEN $4 THEN '' ELSE d.xray_uuid END,
-		        NOT $4 AND p.traffic_limit IS NOT NULL
+		ctx,
+		`SELECT d.wg_public_key, d.wg_address, d.xray_uuid,
+		        p.traffic_limit IS NOT NULL, COALESCE(p.speed_limit, 0)
 		 FROM devices d
 		 JOIN users u ON d.user_id = u.id
 		 JOIN plans p ON u.plan_id = p.id
@@ -685,40 +727,35 @@ func (h *NodeAgentHandler) GetWireGuardPeers(c *fiber.Ctx) error {
 		   AND u.status = 'active'
 		   AND (u.plan_expires_at IS NULL OR u.plan_expires_at > NOW())
 		   AND (p.traffic_limit IS NULL OR u.traffic_used < p.traffic_limit)
-		   AND (p.speed_limit IS NULL OR p.speed_limit <= 0)
+		   AND (COALESCE(p.speed_limit, 0) <= 0 OR ($5 AND d.wireguard_only))
 		   AND d.retired_at IS NULL AND (d.evicted_until IS NULL OR d.evicted_until <= NOW())
 		   AND d.wg_public_key IS NOT NULL AND d.wg_public_key != '' AND d.wg_address IS NOT NULL
 		   AND (p.traffic_limit IS NULL OR $3 OR ($4 AND NOT d.wireguard_only))
 		   AND ((d.wireguard_only AND `+hasAuxiliaryRoute+`) OR (NOT d.wireguard_only AND EXISTS (
 		       SELECT 1 FROM node_group_nodes ngn WHERE ngn.node_group_id = p.node_group_id AND ngn.node_id = $1
 		   )))`,
-		nodeID, "wireguard", metering == "true", metering == "",
+		nodeID, "wireguard", admission.metering, admission.legacy, admission.shaping,
 	)
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": "failed to fetch wireguard peers",
-		})
+		return nil, err
 	}
 	defer rows.Close()
 
 	peers := make([]wireGuardPeerEntry, 0)
 	for rows.Next() {
 		var p wireGuardPeerEntry
-		if err := rows.Scan(&p.PublicKey, &p.AllowedIPs, &p.UUID, &p.Metered); err != nil {
-			continue
+		if err := rows.Scan(&p.PublicKey, &p.AllowedIPs, &p.UUID, &p.Metered, &p.SpeedMbps); err != nil {
+			return nil, err
 		}
 		peers = append(peers, p)
 	}
-	if err := rows.Err(); err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to read wireguard peers"})
-	}
-
-	return c.JSON(peers)
+	return peers, rows.Err()
 }
 
 type hysteria2UserEntry struct {
-	UUID    string `json:"xray_uuid"`
-	Metered bool   `json:"metered,omitempty"`
+	UUID      string `json:"xray_uuid"`
+	Metered   bool   `json:"metered,omitempty"`
+	SpeedMbps int    `json:"speed_mbps,omitempty"`
 }
 
 // GetHysteria2Users returns the device xray_uuids currently eligible to
@@ -731,45 +768,12 @@ type hysteria2UserEntry struct {
 // receive the per-device accounting policy alongside the credential.
 func (h *NodeAgentHandler) GetHysteria2Users(c *fiber.Ctx) error {
 	nodeID := c.Locals("node_id").(string)
-	metering := c.Query("metering_ready")
-
-	rows, err := h.db.Query(
-		context.Background(),
-		`SELECT d.xray_uuid, p.traffic_limit IS NOT NULL
-		 FROM devices d
-		 JOIN users u ON d.user_id = u.id
-		 JOIN plans p ON u.plan_id = p.id
-		 WHERE u.is_active = true
-		   AND u.status = 'active'
-		   AND (u.plan_expires_at IS NULL OR u.plan_expires_at > NOW())
-		   AND (p.traffic_limit IS NULL OR u.traffic_used < p.traffic_limit)
-		   AND (p.speed_limit IS NULL OR p.speed_limit <= 0)
-		   AND d.retired_at IS NULL AND NOT d.wireguard_only
-		   AND (d.evicted_until IS NULL OR d.evicted_until <= NOW())
-		   AND ((($4 OR $3 OR p.traffic_limit IS NULL) AND EXISTS (
-		       SELECT 1 FROM node_group_nodes ngn WHERE ngn.node_group_id = p.node_group_id AND ngn.node_id = $1
-		   )) OR (($3 OR p.traffic_limit IS NULL) AND `+hasAuxiliaryRoute+`))`,
-		nodeID, "hysteria2", metering == "true", metering == "",
-	)
+	admission := auxiliaryAdmissionRequest(c)
+	users, err := h.hysteria2Users(c.UserContext(), nodeID, admission)
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": "failed to fetch hysteria2 users",
-		})
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to fetch hysteria2 users"})
 	}
-	defer rows.Close()
-
-	users := make([]hysteria2UserEntry, 0)
-	for rows.Next() {
-		var user hysteria2UserEntry
-		if err := rows.Scan(&user.UUID, &user.Metered); err != nil {
-			continue
-		}
-		users = append(users, user)
-	}
-	if err := rows.Err(); err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to read hysteria2 users"})
-	}
-	if metering != "" {
+	if !admission.legacy {
 		return c.JSON(users)
 	}
 	uuids := make([]string, 0, len(users))
@@ -777,6 +781,43 @@ func (h *NodeAgentHandler) GetHysteria2Users(c *fiber.Ctx) error {
 		uuids = append(uuids, user.UUID)
 	}
 	return c.JSON(uuids)
+}
+
+func (h *NodeAgentHandler) hysteria2Users(ctx context.Context, nodeID string, admission auxiliaryAdmission) ([]hysteria2UserEntry, error) {
+	rows, err := h.db.Query(
+		ctx,
+		`SELECT d.xray_uuid, p.traffic_limit IS NOT NULL, COALESCE(p.speed_limit, 0)
+		 FROM devices d
+		 JOIN users u ON d.user_id = u.id
+		 JOIN plans p ON u.plan_id = p.id
+		 WHERE u.is_active = true
+		   AND u.status = 'active'
+		   AND (u.plan_expires_at IS NULL OR u.plan_expires_at > NOW())
+		   AND (p.traffic_limit IS NULL OR u.traffic_used < p.traffic_limit)
+		   AND (COALESCE(p.speed_limit, 0) <= 0 OR ($5 AND NOT EXISTS (
+		       SELECT 1 FROM inbounds WHERE node_id=$1 AND enabled AND protocol NOT IN ('wireguard','hysteria2')
+		   )))
+		   AND d.retired_at IS NULL AND NOT d.wireguard_only
+		   AND (d.evicted_until IS NULL OR d.evicted_until <= NOW())
+		   AND ((COALESCE(p.speed_limit, 0) <= 0 AND ($4 OR $3 OR p.traffic_limit IS NULL) AND EXISTS (
+		       SELECT 1 FROM node_group_nodes ngn WHERE ngn.node_group_id = p.node_group_id AND ngn.node_id = $1
+		   )) OR (($3 OR p.traffic_limit IS NULL) AND `+hasAuxiliaryRoute+`))`,
+		nodeID, "hysteria2", admission.metering, admission.legacy, admission.shaping,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	users := make([]hysteria2UserEntry, 0)
+	for rows.Next() {
+		var user hysteria2UserEntry
+		if err := rows.Scan(&user.UUID, &user.Metered, &user.SpeedMbps); err != nil {
+			return nil, err
+		}
+		users = append(users, user)
+	}
+	return users, rows.Err()
 }
 
 type tlsDomainResponse struct {

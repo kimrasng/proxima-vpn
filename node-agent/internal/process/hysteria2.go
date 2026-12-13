@@ -1,6 +1,7 @@
 package process
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -28,13 +30,14 @@ type Hysteria2User struct {
 
 // Hysteria2Config represents the Hysteria2 server configuration.
 type Hysteria2Config struct {
-	Listen    string                 `json:"listen"`
-	TLS       Hysteria2TLS           `json:"tls"`
-	Auth      *Hysteria2Auth         `json:"auth,omitempty"`
-	Users     []Hysteria2User        `json:"users,omitempty"`
-	Bandwidth *Hysteria2Bandwidth    `json:"bandwidth,omitempty"`
-	ACL       *Hysteria2ACL          `json:"acl,omitempty"`
-	Traffic   *Hysteria2TrafficStats `json:"trafficStats,omitempty"`
+	Listen      string                 `json:"listen"`
+	TLS         Hysteria2TLS           `json:"tls"`
+	Auth        *Hysteria2Auth         `json:"auth,omitempty"`
+	Users       []Hysteria2User        `json:"users,omitempty"`
+	Bandwidth   *Hysteria2Bandwidth    `json:"bandwidth,omitempty"`
+	ACL         *Hysteria2ACL          `json:"acl,omitempty"`
+	Traffic     *Hysteria2TrafficStats `json:"trafficStats,omitempty"`
+	DeviceRates map[string]int         `json:"proximaDeviceRates,omitempty"`
 }
 
 type Hysteria2ACL struct {
@@ -87,6 +90,15 @@ func NewHysteria2Manager(binaryPath, configPath string) *Hysteria2Manager {
 		binaryPath: binaryPath,
 		configPath: configPath,
 	}
+}
+
+// SupportsDeviceBandwidth distinguishes the patched runtime from versions
+// that would accept the config but ignore its per-device rates.
+func (m *Hysteria2Manager) SupportsDeviceBandwidth(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, m.binaryPath, "device-bandwidth-capabilities").Output()
+	return err == nil && strings.TrimSpace(string(output)) == "device-bandwidth-v1"
 }
 
 // Start launches the Hysteria2 process.
