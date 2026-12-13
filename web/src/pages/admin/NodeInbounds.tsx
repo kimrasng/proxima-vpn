@@ -58,6 +58,7 @@ export default function NodeInbounds() {
   const tRef = useRef(t);
   tRef.current = t;
   const [nodeName, setNodeName] = useState<string | null>(null);
+  const [nodePort, setNodePort] = useState<number>();
   const [inbounds, setInbounds] = useState<Inbound[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -86,6 +87,11 @@ export default function NodeInbounds() {
   const [ssPassword, setSsPassword] = useState("");
   const [showInboundErrors, setShowInboundErrors] = useState(false);
   const [showTlsErrors, setShowTlsErrors] = useState(false);
+  const runtimeStatusLabels = {
+    ready: t("admin.nodeInbounds.runtime.ready"),
+    pending: t("admin.nodeInbounds.runtime.pending"),
+    certificate_required: t("admin.nodeInbounds.runtime.certificate_required"),
+  };
   const inboundErrors = {
     port: !port.trim() ? t("admin.nodeInbounds.field.portRequired") :
       !Number.isInteger(Number(port)) || Number(port) < 1 || Number(port) > 65535
@@ -129,7 +135,10 @@ export default function NodeInbounds() {
       getNodeTLSStatus(nodeId),
       getNodeXrayVersion(nodeId),
     ]);
-    if (node.status === "fulfilled") setNodeName(node.value.name);
+    if (node.status === "fulfilled") {
+      setNodeName(node.value.name);
+      setNodePort(node.value.port);
+    }
     if (tls.status === "fulfilled") setTlsStatus(tls.value);
     if (xray.status === "fulfilled") setXrayVersion(xray.value);
   }, [nodeId]);
@@ -362,11 +371,16 @@ export default function NodeInbounds() {
             {
               id: "enabled",
               header: t("admin.nodeInbounds.col.enabled"),
-              cell: (item) => (
-                <StatusIndicator type={item.enabled ? "success" : "stopped"}>
+              cell: (item) => {
+                if (item.enabled && item.runtime_status) {
+                  return <StatusIndicator type={item.runtime_status === "ready" ? "success" : "pending"}>
+                    {runtimeStatusLabels[item.runtime_status]}
+                  </StatusIndicator>;
+                }
+                return <StatusIndicator type={item.enabled ? "success" : "stopped"}>
                   {item.enabled ? t("admin.nodeInbounds.enabled") : t("admin.nodeInbounds.disabled")}
-                </StatusIndicator>
-              ),
+                </StatusIndicator>;
+              },
             },
             {
               id: "actions",
@@ -415,9 +429,22 @@ export default function NodeInbounds() {
                 selectedOption={PROTOCOL_OPTIONS.find((o) => o.value === protocol) ?? null}
                 options={PROTOCOL_OPTIONS}
                 disabled={!!lockedProtocol}
-                onChange={({ detail }) => setProtocol(detail.selectedOption.value ?? "vless_reality")}
+                onChange={({ detail }) => {
+                  const selected = detail.selectedOption.value ?? "vless_reality";
+                  setProtocol(selected);
+                  if (selected === "wireguard" || selected === "hysteria2") {
+                    setPort((value) => value || String(nodePort ?? (selected === "wireguard" ? 51820 : 443)));
+                    setTag((value) => value || `${selected}-in`);
+                  }
+                }}
               />
             </FormField>
+
+            {(protocol === "wireguard" || protocol === "hysteria2") && (
+              <Box variant="small" color="text-body-secondary">
+                {protocol === "wireguard" ? t("admin.nodeInbounds.runtime.wireguard") : t("admin.nodeInbounds.runtime.hysteria2")}
+              </Box>
+            )}
 
             <FormField label={t("admin.nodeInbounds.field.port")} errorText={showInboundErrors ? inboundErrors.port : undefined}>
               <Input

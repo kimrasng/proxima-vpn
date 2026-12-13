@@ -3,14 +3,18 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
+	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -27,6 +31,7 @@ import (
 	"github.com/proximavpn/proxima-vpn/node-agent/internal/stats"
 	"github.com/proximavpn/proxima-vpn/node-agent/internal/updater"
 	"github.com/proximavpn/proxima-vpn/node-agent/internal/xray"
+	"github.com/proximavpn/proxima-vpn/pkg/crypto"
 	"github.com/proximavpn/proxima-vpn/pkg/devicebandwidth"
 	"github.com/proximavpn/proxima-vpn/pkg/nodeprov"
 )
@@ -45,6 +50,7 @@ func main() {
 	rootCmd.AddCommand(unregisterCmd())
 	rootCmd.AddCommand(runCmd())
 	rootCmd.AddCommand(versionCmd())
+	rootCmd.AddCommand(installHistoryRuntimeCmd())
 
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
@@ -202,6 +208,13 @@ func runCmd() *cobra.Command {
 			}
 
 			runner := xray.NewXrayRunner("", "")
+			history := newConnectionHistory(ctx, apiClient, configPath)
+			runner.SetHistorySocket(history.socket("xray"))
+			defer func() {
+				if err := history.Close(); err != nil {
+					log.Printf("connection history shutdown: %v", err)
+				}
+			}()
 
 			// Over-limit client connections are closed with the kernel's
 			// SOCK_DESTROY. Say plainly at startup if this host cannot do that,
@@ -306,10 +319,14 @@ func runCmd() *cobra.Command {
 
 			go activeUUIDReportLoop(ctx, apiClient, egressServer)
 			go revokedUUIDPollLoop(ctx, apiClient.GetRevokedDevices, apiClient.AcknowledgeRevocation, egressServer)
-			go heartbeatLoop(ctx, apiClient, runner, xrayVersion, state, policyManager)
+			go heartbeatLoop(ctx, apiClient, runner, xrayVersion, state, policyManager, history)
 			go superviseLoop(ctx, runner, state)
 			go configPollLoop(ctx, apiClient, runner, statsClient, state)
-			go inboundsPollLoop(ctx, apiClient)
+			inboundsDone := make(chan struct{})
+			go func() {
+				defer close(inboundsDone)
+				inboundsPollLoop(ctx, apiClient, history, &state.auxiliary)
+			}()
 			go policyPollLoop(ctx, role, apiClient, policyManager)
 			go updateCheckLoop(ctx, updater.NewUpdater(version, "", cfg.ServerURL, cfg.NodeID, cfg.APIKey))
 			go xrayUpdateLoop(ctx, apiClient, runner, xrayVersion, state)
@@ -321,6 +338,7 @@ func runCmd() *cobra.Command {
 
 			log.Println("shutting down...")
 			cancel()
+			<-inboundsDone
 			return nil
 		},
 	}
@@ -357,6 +375,7 @@ func (h *versionHolder) Get() string {
 // has published: the heartbeat reports configHash, and configPollLoop diffs
 // against users to decide restart vs. incremental update.
 type nodeState struct {
+	auxiliary auxiliaryReport
 	// processMu serializes complete write/restart/rollback and gRPC sequences,
 	// not just individual runner methods. Network downloads happen outside it.
 	processMu            sync.Mutex
@@ -602,7 +621,7 @@ func (s *nodeState) UsersSnapshot() map[userKey]xray.VLESSUser {
 func runRelay(ctx context.Context, cfg *config.AgentConfig, apiClient *client.APIClient, policyManager *relay.Manager) error {
 	log.Println("node role is relay: forwarding only, tunnel services not started")
 
-	go heartbeatLoop(ctx, apiClient, nil, nil, nil, policyManager)
+	go heartbeatLoop(ctx, apiClient, nil, nil, nil, policyManager, nil)
 	go policyPollLoop(ctx, nodeprov.RoleRelay, apiClient, policyManager)
 	go updateCheckLoop(ctx, updater.NewUpdater(version, "", cfg.ServerURL, cfg.NodeID, cfg.APIKey))
 
@@ -693,7 +712,7 @@ const heartbeatInterval = 10 * time.Second
 // heartbeatLoop reports this node's health. runner and state are nil on a relay,
 // which runs no Xray and shapes nothing: there is no process to report on, so the
 // status it sends says so rather than inventing a reading.
-func heartbeatLoop(ctx context.Context, apiClient *client.APIClient, runner *xray.XrayRunner, xrayVersion *versionHolder, state *nodeState, policy *relay.Manager) {
+func heartbeatLoop(ctx context.Context, apiClient *client.APIClient, runner *xray.XrayRunner, xrayVersion *versionHolder, state *nodeState, policy *relay.Manager, history *connectionHistory) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 	ledger := newClosureLedger()
@@ -705,6 +724,11 @@ func heartbeatLoop(ctx context.Context, apiClient *client.APIClient, runner *xra
 		case <-ticker.C:
 			m := stats.CollectSysMetrics()
 			status := client.NodeStatus{ShapingOK: true}
+			if history != nil {
+				status.ConnectionLogging = history.status()
+			} else {
+				status.ConnectionLogging = json.RawMessage(`{"desired_revision":"0","applied_revision":"0","collection_epoch":null,"enabled":false,"state":"unsupported","applied_at":null,"last_config_fetch_at":null,"queue_bytes":"0","dropped_events":"0","error_code":"entry_only","producers":[]}`)
+			}
 			if state != nil {
 				configHash, shapingOK, shapingCount, shapingErr, shapingMode := state.ShapingStatus()
 				status.ConfigHash = configHash
@@ -712,6 +736,7 @@ func heartbeatLoop(ctx context.Context, apiClient *client.APIClient, runner *xra
 				status.ShapingTiers = shapingCount
 				status.ShapingError = shapingErr
 				status.ShapingMode = shapingMode
+				status.AppliedInbounds = state.auxiliary.snapshot()
 			}
 			if runner != nil {
 				status.XrayVersion = xrayVersion.Get()
@@ -1259,130 +1284,231 @@ func applyShaping(config []byte, state *nodeState) {
 // operator edits a chain or a pool, which is the same human timescale.
 const relayRulePollInterval = 30 * time.Second
 
-func inboundsPollLoop(ctx context.Context, apiClient *client.APIClient) {
-	var hy2Manager *process.Hysteria2Manager
-	var wgManager *process.WireGuardManager
-	wgPeers := map[string]process.WireGuardPeer{}
-	var hy2Users []string
+type appliedInbound struct {
+	id      string
+	hash    string
+	running func() bool
+}
 
+type auxiliaryReport struct {
+	mu       sync.RWMutex
+	inbounds []appliedInbound
+}
+
+func (r *auxiliaryReport) replace(inbounds []appliedInbound) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.inbounds = inbounds
+}
+
+func (r *auxiliaryReport) snapshot() map[string]string {
+	r.mu.RLock()
+	inbounds := r.inbounds
+	r.mu.RUnlock()
+	result := make(map[string]string, len(inbounds))
+	for _, inbound := range inbounds {
+		if inbound.running() {
+			result[inbound.id] = inbound.hash
+		}
+	}
+	return result
+}
+
+type auxiliaryRuntimes struct {
+	hysteria       *process.Hysteria2Manager
+	hysteriaUsers  []string
+	hysteriaHash   string
+	hysteriaTLS    process.Hysteria2TLS
+	wireGuard      *process.WireGuardManager
+	wireGuardHash  string
+	wireGuardPeers map[string]process.WireGuardPeer
+}
+
+func inboundsPollLoop(ctx context.Context, apiClient *client.APIClient, history *connectionHistory, report *auxiliaryReport) {
+	var runtimes auxiliaryRuntimes
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
-	applyInbounds(ctx, apiClient, &hy2Manager, &wgManager, &wgPeers, &hy2Users)
+	runtimes.apply(ctx, apiClient, history, report)
 
 	for {
 		select {
 		case <-ctx.Done():
-			if hy2Manager != nil {
-				_ = hy2Manager.Stop()
+			report.replace(nil)
+			if err := history.Close(); err != nil {
+				log.Printf("connection history shutdown: %v", err)
 			}
-			if wgManager != nil {
-				_ = wgManager.Stop()
+			if runtimes.hysteria != nil {
+				_ = runtimes.hysteria.Stop()
+			}
+			if runtimes.wireGuard != nil {
+				_ = runtimes.wireGuard.Stop()
 			}
 			return
 		case <-ticker.C:
-			applyInbounds(ctx, apiClient, &hy2Manager, &wgManager, &wgPeers, &hy2Users)
+			runtimes.apply(ctx, apiClient, history, report)
 		}
 	}
 }
 
-func applyInbounds(ctx context.Context, apiClient *client.APIClient, hy2 **process.Hysteria2Manager, wg **process.WireGuardManager, wgPeers *map[string]process.WireGuardPeer, hy2Users *[]string) {
+func (r *auxiliaryRuntimes) apply(ctx context.Context, apiClient *client.APIClient, history *connectionHistory, report *auxiliaryReport) {
+	var applied []appliedInbound
+	defer func() { report.replace(applied) }()
 	inbounds, err := apiClient.GetInbounds(ctx)
 	if err != nil {
 		log.Printf("inbounds poll: %v", err)
 		return
 	}
 
-	wantHy2 := false
-	wantWG := false
-	var hy2Port int
-	var wgPort int
+	var hy2Inbound, wgInbound *client.InboundConfig
 
-	for _, ib := range inbounds {
+	for i := range inbounds {
+		ib := &inbounds[i]
 		if !ib.Enabled {
 			continue
 		}
 		switch ib.Protocol {
 		case "hysteria2":
-			wantHy2 = true
-			hy2Port = ib.Port
+			if hy2Inbound == nil {
+				hy2Inbound = ib
+			}
 		case "wireguard":
-			wantWG = true
-			wgPort = ib.Port
+			if wgInbound == nil {
+				wgInbound = ib
+			}
 		}
 	}
 
-	if wantHy2 {
-		if *hy2 == nil {
-			*hy2 = process.NewHysteria2Manager("", "")
+	if hy2Inbound != nil {
+		if r.hysteria == nil {
+			r.hysteria = process.NewHysteria2Manager("", "")
+			r.hysteria.SetHistorySocket(history.socket("hysteria2"))
 		}
 
-		users, err := apiClient.GetHysteria2Users(ctx)
-		if err != nil {
-			log.Printf("hysteria2 users poll: %v", err)
-			users = *hy2Users // keep serving the last known-good set
+		if err := r.reconcileHysteria2(ctx, apiClient, hy2Inbound, history); err != nil {
+			log.Printf("hysteria2 reconcile: %v", err)
+		} else {
+			applied = append(applied, appliedInbound{hy2Inbound.ID, r.hysteriaHash, r.hysteria.IsRunning})
 		}
-		slices.Sort(users)
-
-		usersChanged := !slices.Equal(users, *hy2Users)
-		if !(*hy2).IsRunning() || usersChanged {
-			cfg := buildHysteria2Config(hy2Port, inbounds, users)
-			// UpdateConfig only restarts the process if it's already running
-			// (see Hysteria2Manager.UpdateConfig); an explicit Start() covers
-			// the cold-start case below.
-			if err := (*hy2).UpdateConfig(cfg); err != nil {
-				log.Printf("hysteria2 update config: %v", err)
-			} else {
-				*hy2Users = users
-				if !(*hy2).IsRunning() {
-					if err := (*hy2).Start(); err != nil {
-						log.Printf("hysteria2 start: %v", err)
-					} else {
-						log.Printf("hysteria2 started on port %d with %d user(s)", hy2Port, len(users))
-					}
-				} else {
-					log.Printf("hysteria2 users changed, restarted with %d user(s)", len(users))
-				}
-			}
-		}
-	} else if *hy2 != nil && (*hy2).IsRunning() {
-		if err := (*hy2).Stop(); err != nil {
+	} else if r.hysteria != nil && r.hysteria.IsRunning() {
+		if err := r.hysteria.Stop(); err != nil {
 			log.Printf("hysteria2 stop: %v", err)
 		} else {
 			log.Println("hysteria2 stopped (no enabled inbound)")
-			*hy2Users = nil
+			r.hysteriaUsers = nil
+			history.setHysteriaShared(false)
 		}
 	}
 
-	if wantWG {
-		if *wg == nil {
-			*wg = process.NewWireGuardManager("wg0", wgPort, "")
+	if wgInbound != nil {
+		if r.wireGuard == nil {
+			r.wireGuard = process.NewWireGuardManager("wg0", wgInbound.Port, "")
 		}
-		if !(*wg).IsRunning() {
-			cfg := buildWireGuardConfig(wgPort, inbounds)
-			if err := (*wg).GenerateConfig(cfg); err != nil {
-				log.Printf("wireguard generate config: %v", err)
-			} else if err := (*wg).Start(); err != nil {
-				log.Printf("wireguard start: %v", err)
-			} else {
-				log.Printf("wireguard started on port %d", wgPort)
-				// A freshly-started interface always has zero peers (see
-				// buildWireGuardConfig); forget whatever we'd previously
-				// applied so the sync below re-adds everyone.
-				*wgPeers = map[string]process.WireGuardPeer{}
-			}
+		if err := r.reconcileWireGuard(ctx, wgInbound, history); err != nil {
+			log.Printf("wireguard reconcile: %v", err)
+		} else if syncWireGuardPeers(ctx, apiClient, r.wireGuard, r.wireGuardPeers, history) {
+			applied = append(applied, appliedInbound{wgInbound.ID, r.wireGuardHash, r.wireGuard.IsRunning})
 		}
-		if (*wg).IsRunning() {
-			syncWireGuardPeers(ctx, apiClient, *wg, wgPeers)
+	} else if r.wireGuard != nil {
+		if err := history.freezeWireGuard(ctx); err != nil {
+			log.Printf("wireguard history freeze: %v", err)
+			return
 		}
-	} else if *wg != nil && (*wg).IsRunning() {
-		if err := (*wg).Stop(); err != nil {
+		if err := r.wireGuard.Stop(); err != nil {
 			log.Printf("wireguard stop: %v", err)
 		} else {
 			log.Println("wireguard stopped (no enabled inbound)")
-			*wgPeers = map[string]process.WireGuardPeer{}
+			r.wireGuard, r.wireGuardPeers = nil, nil
 		}
 	}
+	if err := history.sync(inbounds); err != nil {
+		log.Printf("connection history suppliers: %v", err)
+	}
+}
+
+func (r *auxiliaryRuntimes) reconcileHysteria2(ctx context.Context, apiClient *client.APIClient, ib *client.InboundConfig, history *connectionHistory) error {
+	wantUsers, err := apiClient.GetHysteria2Users(ctx)
+	if err != nil {
+		return err
+	}
+	slices.Sort(wantUsers)
+	nodeTLS, err := apiClient.GetTLSDomain(ctx)
+	if err != nil {
+		return err
+	}
+	domain := strings.ToLower(strings.TrimSpace(nodeTLS.Domain))
+	hash, err := nodeprov.AuxiliaryInboundHash(ib.Protocol, ib.Port, ib.Settings, domain)
+	if err != nil {
+		return err
+	}
+	cfg := buildHysteria2Config(ib.Port, []client.InboundConfig{*ib}, wantUsers)
+	if nodeTLS.CertFile != "" && nodeTLS.KeyFile != "" {
+		cfg.TLS = process.Hysteria2TLS{Cert: nodeTLS.CertFile, Key: nodeTLS.KeyFile}
+	}
+	if domain != "" {
+		pair, err := tls.LoadX509KeyPair(cfg.TLS.Cert, cfg.TLS.Key)
+		if err != nil {
+			return fmt.Errorf("load Hysteria2 TLS pair: %w", err)
+		}
+		if err := pair.Leaf.VerifyHostname(domain); err != nil {
+			return fmt.Errorf("Hysteria2 TLS domain: %w", err)
+		}
+		now := time.Now()
+		if now.Before(pair.Leaf.NotBefore) || !now.Before(pair.Leaf.NotAfter) {
+			return fmt.Errorf("Hysteria2 TLS certificate is outside its validity period")
+		}
+		cfg.ACL = &process.Hysteria2ACL{Inline: []string{
+			"reject(0.0.0.0/8)", "reject(10.0.0.0/8)", "reject(100.64.0.0/10)",
+			"reject(127.0.0.0/8)", "reject(169.254.0.0/16)", "reject(172.16.0.0/12)",
+			"reject(192.168.0.0/16)", "reject(224.0.0.0/4)", "reject(240.0.0.0/4)",
+			"reject(::)", "reject(::1)", "reject(fc00::/7)", "reject(fe80::/10)", "reject(ff00::/8)",
+		}}
+	}
+	if r.hysteria.IsRunning() && hash == r.hysteriaHash && cfg.TLS == r.hysteriaTLS && slices.Equal(wantUsers, r.hysteriaUsers) {
+		return nil
+	}
+	if err := r.hysteria.UpdateConfig(cfg); err != nil {
+		return err
+	}
+	if !r.hysteria.IsRunning() {
+		if err := r.hysteria.Start(); err != nil {
+			return err
+		}
+	}
+	r.hysteriaHash, r.hysteriaUsers, r.hysteriaTLS = hash, wantUsers, cfg.TLS
+	history.setHysteriaShared(cfg.Auth != nil && cfg.Auth.Type == "password" && len(wantUsers) == 0)
+	return nil
+}
+
+func (r *auxiliaryRuntimes) reconcileWireGuard(ctx context.Context, ib *client.InboundConfig, history *connectionHistory) error {
+	hash, err := nodeprov.AuxiliaryInboundHash(ib.Protocol, ib.Port, ib.Settings, "")
+	if err != nil {
+		return err
+	}
+	if r.wireGuard.IsRunning() && hash == r.wireGuardHash {
+		return nil
+	}
+	cfg := buildWireGuardConfig(ib.Port, []client.InboundConfig{*ib})
+	if _, err := crypto.DeriveWireGuardPublicKey(cfg.PrivateKey); err != nil {
+		return fmt.Errorf("invalid wireguard server key: %w", err)
+	}
+	if prefix, err := netip.ParsePrefix(cfg.Address); err != nil || !prefix.Addr().Is4() {
+		return fmt.Errorf("wireguard interface requires an IPv4 prefix")
+	}
+	if err := history.freezeWireGuard(ctx); err != nil {
+		return err
+	}
+	if err := r.wireGuard.Stop(); err != nil {
+		return err
+	}
+	if err := r.wireGuard.GenerateConfig(cfg); err != nil {
+		return err
+	}
+	if err := r.wireGuard.Start(); err != nil {
+		return err
+	}
+	r.wireGuardHash, r.wireGuardPeers = hash, map[string]process.WireGuardPeer{}
+	return nil
 }
 
 // syncWireGuardPeers fetches the currently-eligible peer set from the server
@@ -1391,11 +1517,11 @@ func applyInbounds(ctx context.Context, apiClient *client.APIClient, hy2 **proce
 // wireguard.go) only for what changed. This runs every inboundsPollLoop tick
 // (30s) so suspensions/expiries/new devices reach the interface without a
 // full wg-quick restart.
-func syncWireGuardPeers(ctx context.Context, apiClient *client.APIClient, wg *process.WireGuardManager, applied *map[string]process.WireGuardPeer) {
+func syncWireGuardPeers(ctx context.Context, apiClient *client.APIClient, wg *process.WireGuardManager, applied map[string]process.WireGuardPeer, history *connectionHistory) bool {
 	peers, err := apiClient.GetWireGuardPeers(ctx)
 	if err != nil {
 		log.Printf("wireguard peers poll: %v", err)
-		return
+		return false
 	}
 
 	want := make(map[string]process.WireGuardPeer, len(peers))
@@ -1406,7 +1532,20 @@ func syncWireGuardPeers(ctx context.Context, apiClient *client.APIClient, wg *pr
 		want[p.PublicKey] = process.WireGuardPeer{PublicKey: p.PublicKey, AllowedIPs: p.AllowedIPs}
 	}
 
-	for pubkey := range *applied {
+	if !maps.Equal(want, applied) {
+		if err := history.freezeWireGuard(ctx); err != nil {
+			log.Printf("wireguard history freeze: %v", err)
+			return false
+		}
+	}
+	// Read the real applied map even on partial mutation failure.
+	defer func() {
+		if err := history.publishWireGuard(ctx, wg); err != nil {
+			log.Printf("wireguard history applied map: %v", err)
+		}
+	}()
+
+	for pubkey := range applied {
 		if _, ok := want[pubkey]; ok {
 			continue
 		}
@@ -1414,25 +1553,26 @@ func syncWireGuardPeers(ctx context.Context, apiClient *client.APIClient, wg *pr
 			log.Printf("wireguard remove peer: %v", err)
 			continue
 		}
-		delete(*applied, pubkey)
+		delete(applied, pubkey)
 	}
 
 	added := 0
 	for pubkey, p := range want {
-		if existing, ok := (*applied)[pubkey]; ok && existing.AllowedIPs == p.AllowedIPs {
+		if existing, ok := applied[pubkey]; ok && existing.AllowedIPs == p.AllowedIPs {
 			continue
 		}
 		if err := wg.AddPeer(p); err != nil {
 			log.Printf("wireguard add peer: %v", err)
 			continue
 		}
-		(*applied)[pubkey] = p
+		applied[pubkey] = p
 		added++
 	}
 
-	if added > 0 || len(*applied) != len(want) {
-		log.Printf("wireguard peers synced: %d active", len(*applied))
+	if added > 0 || len(applied) != len(want) {
+		log.Printf("wireguard peers synced: %d active", len(applied))
 	}
+	return maps.Equal(want, applied)
 }
 
 // buildHysteria2Config builds a per-user Hysteria2 server config: each
@@ -1440,7 +1580,7 @@ func syncWireGuardPeers(ctx context.Context, apiClient *client.APIClient, wg *pr
 // password (auth type "userpass"), so suspending or deleting a device
 // revokes its Hysteria2 access on the next sync, the same as every other
 // protocol. See subscription/singbox.go:singboxHysteria2, which already
-// expects `password: userUUID` on the client side. Falls back to a single
+// expects `password: userUUID:userUUID` on the client side. Falls back to a single
 // node-wide password from inbound settings (legacy behavior) only if no
 // devices are currently eligible.
 func buildHysteria2Config(port int, inbounds []client.InboundConfig, users []string) process.Hysteria2Config {
@@ -1473,6 +1613,11 @@ func buildHysteria2Config(port int, inbounds []client.InboundConfig, users []str
 		}
 	}
 
+	if cfg.Auth == nil {
+		// Start the listener before the first account imports its profile.
+		// An unknown random password keeps it closed until managed users arrive.
+		cfg.Auth = &process.Hysteria2Auth{Type: "userpass", UserPass: map[string]string{crypto.NewUUID(): crypto.NewUUID()}}
+	}
 	return cfg
 }
 

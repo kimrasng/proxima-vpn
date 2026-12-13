@@ -46,7 +46,7 @@ func (h *SubscriptionHandler) getAccountSubscription(c *fiber.Ctx, formatOverrid
 
 	// Reuse the account's oldest live device or create it on first fetch.
 	var deviceID string
-	err = tx.QueryRow(ctx, `SELECT id::text FROM devices WHERE user_id = $1 AND retired_at IS NULL
+	err = tx.QueryRow(ctx, `SELECT id::text FROM devices WHERE user_id = $1 AND retired_at IS NULL AND NOT wireguard_only
  ORDER BY created_at, id LIMIT 1`, user.ID).Scan(&deviceID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		deviceID, err = h.createAccountDevice(ctx, tx, user.ID)

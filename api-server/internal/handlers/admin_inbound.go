@@ -53,14 +53,15 @@ type updateInboundRequest struct {
 }
 
 type inboundResponse struct {
-	ID        string                 `json:"id"`
-	NodeID    string                 `json:"node_id"`
-	Protocol  string                 `json:"protocol"`
-	Port      int                    `json:"port"`
-	Tag       string                 `json:"tag"`
-	Settings  map[string]interface{} `json:"settings"`
-	Enabled   bool                   `json:"enabled"`
-	CreatedAt time.Time              `json:"created_at"`
+	ID            string                 `json:"id"`
+	NodeID        string                 `json:"node_id"`
+	Protocol      string                 `json:"protocol"`
+	Port          int                    `json:"port"`
+	Tag           string                 `json:"tag"`
+	Settings      map[string]interface{} `json:"settings"`
+	Enabled       bool                   `json:"enabled"`
+	RuntimeStatus string                 `json:"runtime_status,omitempty"`
+	CreatedAt     time.Time              `json:"created_at"`
 }
 
 // List returns all inbounds for a node.
@@ -78,8 +79,10 @@ func (h *AdminInboundHandler) List(c *fiber.Ctx) error {
 
 	rows, err := h.db.Query(
 		context.Background(),
-		`SELECT id, node_id, protocol, port, tag, settings, enabled, created_at
-		 FROM inbounds WHERE node_id = $1 ORDER BY created_at`,
+		`SELECT i.id, i.node_id, i.protocol, i.port, i.tag, i.settings, i.enabled, i.created_at,
+		        n.applied_inbounds, COALESCE(n.status = 'online' AND n.last_seen >= NOW() - INTERVAL '40 seconds', false),
+		        n.tls_domain, COALESCE(n.tls_cert_file, '') <> '' AND COALESCE(n.tls_key_file, '') <> ''
+		 FROM inbounds i JOIN nodes n ON n.id = i.node_id WHERE i.node_id = $1 ORDER BY i.created_at`,
 		nodeID,
 	)
 	if err != nil {
@@ -93,9 +96,12 @@ func (h *AdminInboundHandler) List(c *fiber.Ctx) error {
 	for rows.Next() {
 		var ib inboundResponse
 		var settingsRaw json.RawMessage
+		var applied map[string]string
+		var heartbeatFresh, hasTLS bool
+		var tlsDomain string
 		if err := rows.Scan(
 			&ib.ID, &ib.NodeID, &ib.Protocol, &ib.Port, &ib.Tag,
-			&settingsRaw, &ib.Enabled, &ib.CreatedAt,
+			&settingsRaw, &ib.Enabled, &ib.CreatedAt, &applied, &heartbeatFresh, &tlsDomain, &hasTLS,
 		); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 				"error": "failed to scan inbound",
@@ -104,7 +110,25 @@ func (h *AdminInboundHandler) List(c *fiber.Ctx) error {
 		if err := json.Unmarshal(settingsRaw, &ib.Settings); err != nil {
 			ib.Settings = make(map[string]interface{})
 		}
+		if ib.Enabled && (ib.Protocol == "wireguard" || ib.Protocol == "hysteria2") {
+			inbound := auxiliaryInbound{ID: ib.ID, Settings: settingsRaw}
+			var domain string
+			if ib.Protocol == "hysteria2" {
+				domain, _ = parseSubscriptionHostname(tlsDomain)
+			}
+			switch {
+			case ib.Protocol == "hysteria2" && (!hasTLS || domain == ""):
+				ib.RuntimeStatus = "certificate_required"
+			case heartbeatFresh && inbound.applied(ib.Protocol, ib.Port, domain, applied):
+				ib.RuntimeStatus = "ready"
+			default:
+				ib.RuntimeStatus = "pending"
+			}
+		}
 		inbounds = append(inbounds, ib)
+	}
+	if err := rows.Err(); err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "failed to list inbounds"})
 	}
 
 	return c.JSON(inbounds)

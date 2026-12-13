@@ -22,6 +22,7 @@ import type { UserSummary } from "../api/types";
 import * as userApi from "../api/user";
 import { useUserResource } from "../hooks/useUserResource";
 import { getAccountSubscriptionUrl } from "../utils/subscriptionUrl";
+import ProtocolConnect from "./ProtocolConnect";
 import {
   appsFor,
   detectPlatform,
@@ -661,6 +662,9 @@ export default function DeviceQuickConnect({
           </SpaceBetween>
         </Modal>
       </Container>
+      {full && usable && !profile.loading && !domains.loading && url && (
+        <Box margin={{ top: "l" }}><ProtocolConnect accountUrl={url} /></Box>
+      )}
     </div>
   );
 }

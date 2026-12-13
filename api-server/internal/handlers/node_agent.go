@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
@@ -338,16 +340,154 @@ func (h *NodeAgentHandler) ConfigDigest(c *fiber.Ctx) error {
 	return c.JSON(digest)
 }
 
+// SyncConnectionHistoryBindings runs only on the authenticated private history
+// config route. Labels come from actual generated clients, not suffix parsing.
+// Credential generations are hashed; neither secrets nor manifests are logged.
+func (h *NodeAgentHandler) SyncConnectionHistoryBindings(c *fiber.Ctx) error {
+	nodeID, err := historyNode(c)
+	if err != nil {
+		return err
+	}
+	ctx := c.UserContext()
+	service := services.NewConnectionHistoryService(h.db)
+	cfg, err := service.Config(ctx, nodeID)
+	if err != nil {
+		return historyResponse(c, nil, err)
+	}
+	desired, err := h.connectionHistoryBindings(ctx, nodeID)
+	if err != nil {
+		return historyResponse(c, nil, err)
+	}
+	if _, err := service.ReconcileBindings(ctx, nodeID, cfg.Revision, desired); err != nil {
+		return historyResponse(c, nil, err)
+	}
+	return c.Next()
+}
+
+func (h *NodeAgentHandler) connectionHistoryBindings(ctx context.Context, nodeID string) ([]services.ConnectionHistoryBindingSpec, error) {
+	var role nodeprov.Role
+	if err := h.db.QueryRow(ctx, `SELECT role FROM nodes WHERE id=$1`, nodeID).Scan(&role); err != nil {
+		return nil, err
+	}
+	if !role.Exits() {
+		return []services.ConnectionHistoryBindingSpec{}, nil
+	}
+	type device struct {
+		id, user, name, email, uuid, publicKey string
+		eligible                               bool
+	}
+	rows, err := h.db.Query(ctx, `SELECT d.id::text,d.user_id::text,d.name,u.email,d.xray_uuid,
+ COALESCE(d.wg_public_key,''),
+ EXISTS(SELECT 1 FROM plans p JOIN node_group_nodes ngn ON ngn.node_group_id=p.node_group_id
+ WHERE p.id=u.plan_id AND ngn.node_id=$1 AND u.is_active AND u.status='active'
+ AND (u.plan_expires_at IS NULL OR u.plan_expires_at>NOW())
+ AND (p.traffic_limit IS NULL OR u.traffic_used<p.traffic_limit)
+ AND (p.speed_limit IS NULL OR p.speed_limit<=0))
+ FROM devices d JOIN users u ON u.id=d.user_id`, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	devices := map[string]device{}
+	for rows.Next() {
+		var d device
+		if err := rows.Scan(&d.id, &d.user, &d.name, &d.email, &d.uuid, &d.publicKey, &d.eligible); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		devices[d.uuid] = d
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	desired := []services.ConnectionHistoryBindingSpec{}
+	add := func(runtime, tag, kind, label, generation string, d *device) {
+		b := services.ConnectionHistoryBindingSpec{Binding: nodeprov.HistoryBinding{
+			Runtime: runtime, InboundTag: tag, LabelKind: kind, Label: label, Kind: "shared",
+		}}
+		digest := sha256.Sum256([]byte(generation))
+		b.Generation = hex.EncodeToString(digest[:])
+		if d != nil {
+			b.Binding.Kind = "device"
+			b.Owner = services.ConnectionHistoryBindingOwner{
+				UserID: &d.user, DeviceID: &d.id, UserSnapshot: &d.email, DeviceSnapshot: &d.name,
+			}
+		}
+		desired = append(desired, b)
+	}
+	raw, err := h.xrayConfigSvc.GenerateConfig(ctx, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	var generated struct {
+		Inbounds []struct {
+			Tag      string `json:"tag"`
+			Protocol string `json:"protocol"`
+			Settings struct {
+				Method   string `json:"method"`
+				Password string `json:"password"`
+				Clients  []struct {
+					ID       string `json:"id"`
+					Password string `json:"password"`
+					Email    string `json:"email"`
+				} `json:"clients"`
+			} `json:"settings"`
+		} `json:"inbounds"`
+	}
+	if err := json.Unmarshal(raw, &generated); err != nil {
+		return nil, err
+	}
+	for _, ib := range generated.Inbounds {
+		switch ib.Protocol {
+		case "vless", "vmess", "trojan":
+			for _, user := range ib.Settings.Clients {
+				credential := user.ID
+				if ib.Protocol == "trojan" {
+					credential = user.Password
+				}
+				if d, ok := devices[credential]; ok && user.Email != "" {
+					add("xray", ib.Tag, "xray_email", user.Email, credential, &d)
+				}
+			}
+		case "shadowsocks":
+			add("xray", ib.Tag, "shared_inbound", ib.Tag, ib.Settings.Method+"\x00"+ib.Settings.Password, nil)
+		}
+	}
+	var hysteria, wireguard bool
+	err = h.db.QueryRow(ctx, `SELECT
+ EXISTS(SELECT 1 FROM inbounds WHERE node_id=$1 AND enabled AND protocol='hysteria2'),
+ EXISTS(SELECT 1 FROM inbounds WHERE node_id=$1 AND enabled AND protocol='wireguard')`, nodeID).Scan(&hysteria, &wireguard)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range devices {
+		if !d.eligible {
+			continue
+		}
+		if hysteria {
+			add("hysteria2", "hysteria2", "hysteria_auth_id", d.uuid, d.uuid, &d)
+		}
+		if wireguard && d.publicKey != "" {
+			add("wireguard", "wg0", "wg_public_key", d.publicKey, d.publicKey, &d)
+		}
+	}
+	// The legacy node-wide Hysteria password has no proven per-device owner.
+	// Without an authenticated public label it deliberately remains unknown.
+	return desired, nil
+}
+
 type heartbeatRequest struct {
-	CPUUsage    float64 `json:"cpu_usage"`
-	MemoryUsage float64 `json:"memory_usage"`
-	DiskUsage   float64 `json:"disk_usage"`
-	LoadAvg     float64 `json:"load_avg"`
-	NetworkIn   float64 `json:"network_in"`
-	NetworkOut  float64 `json:"network_out"`
-	XrayVersion string  `json:"xray_version"`
-	ConfigHash  string  `json:"config_hash"`
-	XrayRunning bool    `json:"xray_running"`
+	CPUUsage        float64           `json:"cpu_usage"`
+	MemoryUsage     float64           `json:"memory_usage"`
+	DiskUsage       float64           `json:"disk_usage"`
+	LoadAvg         float64           `json:"load_avg"`
+	NetworkIn       float64           `json:"network_in"`
+	NetworkOut      float64           `json:"network_out"`
+	XrayVersion     string            `json:"xray_version"`
+	ConfigHash      string            `json:"config_hash"`
+	XrayRunning     bool              `json:"xray_running"`
+	AppliedInbounds map[string]string `json:"applied_inbounds"`
 	// A node that cannot run tc serves speed-limited users at full rate. It
 	// stays otherwise healthy, so the panel has to carry the bad news.
 	ShapingMode  string `json:"shaping_mode"`
@@ -360,9 +500,10 @@ type heartbeatRequest struct {
 	PolicyFingerprint string `json:"policy_fingerprint"`
 	PolicyError       string `json:"policy_error"`
 	// Per-route forwarded bytes since the previous heartbeat (Entries only).
-	RouteTraffic []nodeprov.RouteTraffic   `json:"route_traffic"`
-	RelayFlows   *nodeprov.RelayFlowReport `json:"relay_flows"`
-	TunnelReport *nodeprov.TunnelReport    `json:"tunnel_report"`
+	RouteTraffic      []nodeprov.RouteTraffic   `json:"route_traffic"`
+	RelayFlows        *nodeprov.RelayFlowReport `json:"relay_flows"`
+	TunnelReport      *nodeprov.TunnelReport    `json:"tunnel_report"`
+	ConnectionLogging json.RawMessage           `json:"connection_logging"`
 }
 
 func (h *NodeAgentHandler) Heartbeat(c *fiber.Ctx) error {
@@ -375,6 +516,16 @@ func (h *NodeAgentHandler) Heartbeat(c *fiber.Ctx) error {
 		})
 	}
 
+	if len(req.ConnectionLogging) > 0 && string(req.ConnectionLogging) != "null" {
+		status, err := services.DecodeConnectionHistoryStatus(req.ConnectionLogging)
+		if err == nil {
+			err = services.NewConnectionHistoryService(h.db).RecordStatus(c.UserContext(), nodeID, status)
+		}
+		if err != nil {
+			return historyResponse(c, nil, err)
+		}
+	}
+
 	_, err := h.db.Exec(
 		context.Background(),
 		`UPDATE nodes
@@ -382,6 +533,7 @@ func (h *NodeAgentHandler) Heartbeat(c *fiber.Ctx) error {
 		     network_in = $5, network_out = $6, last_seen = NOW(), status = 'online',
 		     xray_version = COALESCE(NULLIF($7, ''), xray_version),
 		     config_hash = $8, xray_running = $9,
+		     applied_inbounds = CASE WHEN jsonb_typeof($17::jsonb) = 'object' THEN $17::jsonb ELSE '{}'::jsonb END,
 		     shaping_ok = $10, shaping_tiers = $11, shaping_error = $12, shaping_mode = $14,
 		     policy_fingerprint = COALESCE(NULLIF($15, ''), policy_fingerprint),
 		     policy_error = CASE WHEN $15 = '' AND $16 = '' THEN policy_error ELSE NULLIF($16, '') END,
@@ -396,7 +548,7 @@ func (h *NodeAgentHandler) Heartbeat(c *fiber.Ctx) error {
 		req.NetworkIn, req.NetworkOut, req.XrayVersion,
 		req.ConfigHash, req.XrayRunning,
 		req.ShapingOK, req.ShapingTiers, req.ShapingError, nodeID, req.ShapingMode,
-		req.PolicyFingerprint, req.PolicyError,
+		req.PolicyFingerprint, req.PolicyError, req.AppliedInbounds,
 	)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
@@ -492,6 +644,16 @@ type wireGuardPeerEntry struct {
 	AllowedIPs string `json:"allowed_ips"`
 }
 
+const hasAuxiliaryRoute = `EXISTS (
+	SELECT 1 FROM node_group_chains ngc JOIN node_chains c ON c.id = ngc.chain_id
+	JOIN nodes n ON n.id = c.exit_node_id
+	JOIN inbounds ib ON ib.node_id = n.id AND ib.protocol = $2 AND ib.enabled
+	WHERE ngc.node_group_id = p.node_group_id AND c.exit_node_id = $1 AND c.enabled
+	  AND ((c.entry_node_id IS NULL AND c.relay_pool_id IS NULL AND n.publish_direct)
+	    OR ((c.entry_node_id IS NOT NULL OR c.relay_pool_id IS NOT NULL)
+	      AND c.transport IN ('udp', 'tcp_udp') AND c.exit_port = ib.port))
+)`
+
 // GetWireGuardPeers returns the WireGuard peers (device public key + tunnel
 // address) that should currently be admitted on this node's wg0 interface.
 // The eligibility predicate mirrors XrayConfigService.GenerateConfig's active-
@@ -512,16 +674,17 @@ func (h *NodeAgentHandler) GetWireGuardPeers(c *fiber.Ctx) error {
 		 FROM devices d
 		 JOIN users u ON d.user_id = u.id
 		 JOIN plans p ON u.plan_id = p.id
-		 JOIN node_groups ng ON p.node_group_id = ng.id
-		 JOIN node_group_nodes ngn ON ng.id = ngn.node_group_id
-		 WHERE ngn.node_id = $1
-		   AND u.is_active = true
+		 WHERE u.is_active = true
 		   AND u.status = 'active'
 		   AND (u.plan_expires_at IS NULL OR u.plan_expires_at > NOW())
 		   AND (p.traffic_limit IS NULL OR u.traffic_used < p.traffic_limit)
 		   AND (p.speed_limit IS NULL OR p.speed_limit <= 0)
-		   AND d.wg_public_key IS NOT NULL AND d.wg_public_key != ''`,
-		nodeID,
+		   AND d.retired_at IS NULL AND (d.evicted_until IS NULL OR d.evicted_until <= NOW())
+		   AND d.wg_public_key IS NOT NULL AND d.wg_public_key != '' AND d.wg_address IS NOT NULL
+		   AND ((d.wireguard_only AND p.traffic_limit IS NULL AND `+hasAuxiliaryRoute+`) OR (NOT d.wireguard_only AND EXISTS (
+		       SELECT 1 FROM node_group_nodes ngn WHERE ngn.node_group_id = p.node_group_id AND ngn.node_id = $1
+		   )))`,
+		nodeID, "wireguard",
 	)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
@@ -546,7 +709,7 @@ func (h *NodeAgentHandler) GetWireGuardPeers(c *fiber.Ctx) error {
 // authenticate against this node's Hysteria2 server. Each uuid is used as
 // both username and password (see buildHysteria2Config in node-agent/cmd/
 // main.go), matching subscription/singbox.go:singboxHysteria2's existing
-// `password: userUUID` expectation. Eligibility mirrors GetWireGuardPeers and
+// `password: userUUID:userUUID` expectation. Eligibility mirrors GetWireGuardPeers and
 // XrayConfigService.GenerateConfig so Hysteria2 access is revoked on the same
 // conditions as every other protocol.
 func (h *NodeAgentHandler) GetHysteria2Users(c *fiber.Ctx) error {
@@ -558,15 +721,17 @@ func (h *NodeAgentHandler) GetHysteria2Users(c *fiber.Ctx) error {
 		 FROM devices d
 		 JOIN users u ON d.user_id = u.id
 		 JOIN plans p ON u.plan_id = p.id
-		 JOIN node_groups ng ON p.node_group_id = ng.id
-		 JOIN node_group_nodes ngn ON ng.id = ngn.node_group_id
-		 WHERE ngn.node_id = $1
-		   AND u.is_active = true
+		 WHERE u.is_active = true
 		   AND u.status = 'active'
 		   AND (u.plan_expires_at IS NULL OR u.plan_expires_at > NOW())
 		   AND (p.traffic_limit IS NULL OR u.traffic_used < p.traffic_limit)
-		   AND (p.speed_limit IS NULL OR p.speed_limit <= 0)`,
-		nodeID,
+		   AND (p.speed_limit IS NULL OR p.speed_limit <= 0)
+		   AND d.retired_at IS NULL AND NOT d.wireguard_only
+		   AND (d.evicted_until IS NULL OR d.evicted_until <= NOW())
+		   AND (EXISTS (
+		       SELECT 1 FROM node_group_nodes ngn WHERE ngn.node_group_id = p.node_group_id AND ngn.node_id = $1
+	   ) OR (p.traffic_limit IS NULL AND `+hasAuxiliaryRoute+`))`,
+		nodeID, "hysteria2",
 	)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
@@ -588,8 +753,10 @@ func (h *NodeAgentHandler) GetHysteria2Users(c *fiber.Ctx) error {
 }
 
 type tlsDomainResponse struct {
-	Domain string `json:"domain"`
-	Email  string `json:"email"`
+	Domain   string `json:"domain"`
+	Email    string `json:"email"`
+	CertFile string `json:"cert_file,omitempty"`
+	KeyFile  string `json:"key_file,omitempty"`
 }
 
 // GetTLSDomain returns the TLS domain/email an admin requested for this node
@@ -600,19 +767,19 @@ type tlsDomainResponse struct {
 func (h *NodeAgentHandler) GetTLSDomain(c *fiber.Ctx) error {
 	nodeID := c.Locals("node_id").(string)
 
-	var domain, email string
+	var result tlsDomainResponse
 	err := h.db.QueryRow(
 		context.Background(),
-		`SELECT tls_domain, tls_email FROM nodes WHERE id = $1`,
+		`SELECT tls_domain, tls_email, COALESCE(tls_cert_file, ''), COALESCE(tls_key_file, '') FROM nodes WHERE id = $1`,
 		nodeID,
-	).Scan(&domain, &email)
+	).Scan(&result.Domain, &result.Email, &result.CertFile, &result.KeyFile)
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
 			"error": "failed to fetch node",
 		})
 	}
 
-	return c.JSON(tlsDomainResponse{Domain: domain, Email: email})
+	return c.JSON(result)
 }
 
 type nodeRoleResponse struct {

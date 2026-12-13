@@ -1,13 +1,50 @@
 package process
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 )
+
+// AppliedPeers reads the kernel result, including after a partially failed
+// reconciliation. Desired API peers are not proof of what the interface uses.
+func (m *WireGuardManager) AppliedPeers(ctx context.Context) (int, []WireGuardPeer, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	iface, err := net.InterfaceByName(m.interfaceName)
+	if err != nil {
+		return 0, nil, fmt.Errorf("find WireGuard interface: %w", err)
+	}
+	output, err := exec.CommandContext(ctx, "wg", "show", m.interfaceName, "allowed-ips").Output()
+	if err != nil {
+		return 0, nil, fmt.Errorf("read applied WireGuard peers: %w", err)
+	}
+	peers := []WireGuardPeer{}
+	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if len(fields) < 2 {
+			return 0, nil, fmt.Errorf("WireGuard peer has no applied map entry")
+		}
+		var prefixes []string
+		for _, field := range fields[1:] {
+			for _, prefix := range strings.Split(field, ",") {
+				if prefix != "" && prefix != "(none)" {
+					prefixes = append(prefixes, prefix)
+				}
+			}
+		}
+		peers = append(peers, WireGuardPeer{PublicKey: fields[0], AllowedIPs: strings.Join(prefixes, ",")})
+	}
+	return iface.Index, peers, nil
+}
 
 // WireGuardConfig represents the full configuration for a WireGuard interface.
 type WireGuardConfig struct {
@@ -53,7 +90,13 @@ func (m *WireGuardManager) Start() error {
 	defer m.mu.Unlock()
 
 	if m.running {
-		return fmt.Errorf("wireguard interface %s is already running", m.interfaceName)
+		if m.interfaceExists() {
+			return fmt.Errorf("wireguard interface %s is already running", m.interfaceName)
+		}
+		m.running = false
+	}
+	if err := m.enableForwarding(); err != nil {
+		return err
 	}
 
 	cmd := exec.Command("wg-quick", "up", m.configPath)
@@ -61,6 +104,7 @@ func (m *WireGuardManager) Start() error {
 	cmd.Stderr = os.Stderr
 
 	if err := cmd.Run(); err != nil {
+		_ = m.clearForwarding()
 		return fmt.Errorf("wg-quick up %s: %w", m.interfaceName, err)
 	}
 
@@ -77,23 +121,62 @@ func (m *WireGuardManager) Stop() error {
 		return nil
 	}
 
-	cmd := exec.Command("wg-quick", "down", m.configPath)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("wg-quick down %s: %w", m.interfaceName, err)
+	if m.interfaceExists() {
+		cmd := exec.Command("wg-quick", "down", m.configPath)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("wg-quick down %s: %w", m.interfaceName, err)
+		}
 	}
 
 	m.running = false
-	return nil
+	return m.clearForwarding()
 }
 
 // IsRunning checks if the WireGuard interface exists by querying wg show.
 func (m *WireGuardManager) IsRunning() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.running && m.interfaceExists()
+}
+
+func (m *WireGuardManager) interfaceExists() bool {
 	cmd := exec.Command("wg", "show", m.interfaceName)
-	err := cmd.Run()
-	return err == nil
+	return cmd.Run() == nil
+}
+
+func (m *WireGuardManager) enableForwarding() error {
+	if output, err := exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").CombinedOutput(); err != nil {
+		return fmt.Errorf("enable WireGuard forwarding: %w: %s", err, output)
+	}
+	// WireGuard allowed-ips validates peer sources. Block forwarding between peers
+	// and allow established return traffic from their IPv4 egress.
+	rules := fmt.Sprintf(`add table ip proxima_wireguard
+flush table ip proxima_wireguard
+add chain ip proxima_wireguard input { type filter hook input priority filter; policy accept; }
+add rule ip proxima_wireguard input iifname %[1]q drop
+add chain ip proxima_wireguard forward { type filter hook forward priority filter; policy accept; }
+add rule ip proxima_wireguard forward iifname %[1]q oifname %[1]q drop
+add rule ip proxima_wireguard forward iifname %[1]q ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } drop
+add rule ip proxima_wireguard forward oifname %[1]q ct state established,related accept
+add rule ip proxima_wireguard forward oifname %[1]q drop
+add chain ip proxima_wireguard postrouting { type nat hook postrouting priority srcnat; policy accept; }
+add rule ip proxima_wireguard postrouting iifname %[1]q oifname != %[1]q masquerade
+`, m.interfaceName)
+	cmd := exec.Command("nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(rules)
+	if output, err := cmd.CombinedOutput(); err != nil || len(output) != 0 {
+		return fmt.Errorf("apply WireGuard forwarding: %v: %s", err, output)
+	}
+	return nil
+}
+
+func (m *WireGuardManager) clearForwarding() error {
+	if output, err := exec.Command("nft", "delete", "table", "ip", "proxima_wireguard").CombinedOutput(); err != nil {
+		return fmt.Errorf("remove WireGuard forwarding: %w: %s", err, output)
+	}
+	return nil
 }
 
 // AddPeer adds a peer to the running WireGuard interface via wg set.

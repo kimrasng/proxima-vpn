@@ -2,6 +2,7 @@ package process
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -32,6 +33,11 @@ type Hysteria2Config struct {
 	Auth      *Hysteria2Auth      `json:"auth,omitempty"`
 	Users     []Hysteria2User     `json:"users,omitempty"`
 	Bandwidth *Hysteria2Bandwidth `json:"bandwidth,omitempty"`
+	ACL       *Hysteria2ACL       `json:"acl,omitempty"`
+}
+
+type Hysteria2ACL struct {
+	Inline []string `json:"inline"`
 }
 
 // Hysteria2TLS holds TLS certificate configuration.
@@ -59,12 +65,13 @@ type Hysteria2Bandwidth struct {
 
 // Hysteria2Manager manages the Hysteria2 process lifecycle.
 type Hysteria2Manager struct {
-	cmd        *exec.Cmd
-	configPath string
-	binaryPath string
-	mu         sync.Mutex
-	running    bool
-	done       chan struct{}
+	cmd           *exec.Cmd
+	configPath    string
+	binaryPath    string
+	historySocket string
+	mu            sync.Mutex
+	running       bool
+	done          chan struct{}
 }
 
 // NewHysteria2Manager creates a new Hysteria2 process manager.
@@ -95,6 +102,9 @@ func (m *Hysteria2Manager) Start() error {
 	}
 
 	m.cmd = exec.Command(m.binaryPath, "server", "--config", m.configPath)
+	if m.historySocket != "" {
+		m.cmd.Env = append(os.Environ(), "PROXIMA_HISTORY_SOCKET="+m.historySocket)
+	}
 	m.cmd.Stdout = newPrefixWriter("hysteria2")
 	m.cmd.Stderr = newPrefixWriter("hysteria2")
 
@@ -105,7 +115,7 @@ func (m *Hysteria2Manager) Start() error {
 	m.running = true
 	m.done = make(chan struct{})
 
-	go m.waitForExit()
+	go m.waitForExit(m.cmd, m.done)
 
 	return nil
 }
@@ -121,25 +131,19 @@ func (m *Hysteria2Manager) Stop() error {
 		return nil
 	}
 
-	if err := m.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		m.running = false
-		m.cmd = nil
-		m.mu.Unlock()
-		return nil
-	}
-
+	cmd := m.cmd
 	done := m.done
+	err := cmd.Process.Signal(syscall.SIGTERM)
 	m.mu.Unlock()
+	if err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("signal hysteria2: %w", err)
+	}
 
 	select {
 	case <-done:
 		return nil
 	case <-time.After(hysteria2StopTimeout):
-		m.mu.Lock()
-		if m.cmd != nil && m.cmd.Process != nil {
-			_ = m.cmd.Process.Kill()
-		}
-		m.mu.Unlock()
+		_ = cmd.Process.Kill()
 		<-done
 		return fmt.Errorf("hysteria2 did not exit gracefully, killed")
 	}
@@ -158,6 +162,13 @@ func (m *Hysteria2Manager) IsRunning() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.running
+}
+
+// SetHistorySocket is set before Start and remains independent of VPN config.
+func (m *Hysteria2Manager) SetHistorySocket(path string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.historySocket = path
 }
 
 // UpdateConfig writes the given config to disk and restarts the process.
@@ -183,22 +194,29 @@ func (m *Hysteria2Manager) writeConfig(data []byte) error {
 		return fmt.Errorf("create config dir: %w", err)
 	}
 
-	if err := os.WriteFile(m.configPath, data, 0o644); err != nil {
+	if err := os.WriteFile(m.configPath, data, 0o600); err != nil {
 		return fmt.Errorf("write hysteria2 config: %w", err)
+	}
+	if err := os.Chmod(m.configPath, 0o600); err != nil {
+		return fmt.Errorf("protect hysteria2 config: %w", err)
 	}
 
 	return nil
 }
 
-func (m *Hysteria2Manager) waitForExit() {
-	err := m.cmd.Wait()
+func (m *Hysteria2Manager) waitForExit(cmd *exec.Cmd, done chan struct{}) {
+	err := cmd.Wait()
 
 	m.mu.Lock()
+	if info, statErr := os.Lstat(m.historySocket); statErr == nil && info.Mode()&os.ModeSocket != 0 {
+		if removeErr := os.Remove(m.historySocket); removeErr != nil && !os.IsNotExist(removeErr) {
+			log.Printf("remove exited Hysteria history socket: %v", removeErr)
+		}
+	}
 	m.running = false
 	m.cmd = nil
+	close(done)
 	m.mu.Unlock()
-
-	close(m.done)
 
 	if err != nil {
 		log.Printf("[hysteria2] process exited with error: %v", err)

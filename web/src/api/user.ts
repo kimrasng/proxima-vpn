@@ -1,4 +1,4 @@
-import { get, post, put, patch, del, setClientTokenType } from './client';
+import { get, getText, post, put, patch, del, setClientTokenType } from './client';
 import type {
   UserProfile,
   UpdateProfileRequest,
@@ -18,6 +18,8 @@ import type {
   ResetTicket,
   UserResetTicket,
   RedeemResetTicketResult,
+  ConnectionOptions,
+  Device,
   SupportHelp,
   SupportTicket,
   SupportThread,
@@ -47,6 +49,36 @@ export function getTrafficStats(): Promise<TrafficStats> {
 export function getSummary(): Promise<UserSummary> {
   applyUserClient();
   return get<UserSummary>('/api/v1/user/summary');
+}
+
+export async function listConnectionOptions(): Promise<ConnectionOptions> {
+  applyUserClient();
+  const options = await get<ConnectionOptions>('/api/v1/user/connection-options');
+  if (!Array.isArray(options?.wireguard) || typeof options.hysteria2 !== 'boolean') {
+    throw new Error('Invalid connection options response');
+  }
+  return options;
+}
+
+export async function listWireGuardDevices(): Promise<Device[]> {
+  applyUserClient();
+  const devices = await get<Device[]>('/api/v1/user/devices');
+  return devices.filter((device) => device.wireguard_only);
+}
+
+export function createWireGuardDevice(name: string): Promise<Device> {
+  applyUserClient();
+  return post<Device>('/api/v1/user/devices', { name, wireguard_only: true });
+}
+
+export function removeWireGuardDevice(id: string): Promise<void> {
+  applyUserClient();
+  return del<void>(`/api/v1/user/devices/${encodeURIComponent(id)}`);
+}
+
+export function getWireGuardProfile(deviceId: string, routeId: string): Promise<string> {
+  applyUserClient();
+  return getText(`/api/v1/user/devices/${encodeURIComponent(deviceId)}/wireguard?route_id=${encodeURIComponent(routeId)}`);
 }
 
 // A malformed body must not reach components that map over the list: the

@@ -46,6 +46,16 @@ func (s *Server) registerRoutes() {
 
 	admin.Use(middleware.AdminJWTMiddleware(s.config.JWT.Secret, s.db))
 
+	nodeAgentHandler := handlers.NewNodeAgentHandler(s.db, s.redis, services.ManagedEntryDNSIntentConfig{
+		Enabled: s.config.ManagedEntryDNS.Active(), ZoneID: s.config.ManagedEntryDNS.ZoneID,
+		BaseDomain: s.config.ManagedEntryDNS.BaseDomain,
+	})
+	api.Post("/nodes/register", nodeAgentHandler.Register)
+	nodeAgent := api.Group("/nodes/:id", middleware.NodeAPIKeyMiddleware(s.db))
+	nodeAgent.Get("/connection-history/config", nodeAgentHandler.SyncConnectionHistoryBindings)
+	historyHandler := handlers.NewConnectionHistoryHandler(services.NewConnectionHistoryService(s.db), services.NewActivityService(s.db))
+	historyHandler.RegisterRoutes(nodeAgent, admin)
+
 	adminAccounts := handlers.NewAdminAccountsHandler(s.db)
 	admin.Get("/me", adminAccounts.Me)
 	admin.Patch("/me", adminAccounts.UpdateMe)
@@ -296,14 +306,6 @@ func (s *Server) registerRoutes() {
 		admin.Get("/backup/download", adminBackupHandler.DownloadBackup)
 	}
 
-	nodeAgentHandler := handlers.NewNodeAgentHandler(s.db, s.redis, services.ManagedEntryDNSIntentConfig{
-		Enabled: s.config.ManagedEntryDNS.Active(), ZoneID: s.config.ManagedEntryDNS.ZoneID,
-		BaseDomain: s.config.ManagedEntryDNS.BaseDomain,
-	})
-	api.Post("/nodes/register", nodeAgentHandler.Register)
-
-	nodeAgent := api.Group("/nodes/:id")
-	nodeAgent.Use(middleware.NodeAPIKeyMiddleware(s.db))
 	nodeAgent.Delete("/", nodeAgentHandler.Unregister)
 	nodeAgent.Get("/config", nodeAgentHandler.Config)
 	nodeAgent.Get("/config/digest", nodeAgentHandler.ConfigDigest)
@@ -542,6 +544,8 @@ func (s *Server) registerRoutes() {
 	clientAPI.Get("/guides/:id", need(services.ScopeContentRead), userGuideHandler.GetPublished)
 
 	subscriptionHandler := handlers.NewSubscriptionHandler(s.db, s.config.Subscription.UpdateInterval)
+	user.Get("/connection-options", subscriptionHandler.ConnectionOptions)
+	user.Get("/devices/:id/wireguard", subscriptionHandler.WireGuardProfile)
 	subLimiter := limiter.New(limiter.Config{
 		Max:        60,
 		Expiration: 1 * time.Minute,

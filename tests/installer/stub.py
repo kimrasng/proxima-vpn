@@ -57,6 +57,14 @@ elif name == "curl":
     else:
         raise RuntimeError("Unexpected network request: " + url)
 elif name == "node-agent":
+    if args[0] == "install-runtime":
+        runtime = args[args.index("--runtime") + 1]
+        manifest = json.loads(sandbox_path(args[args.index("--manifest") + 1]).read_text())
+        artifact = next(item for item in manifest["artifacts"] if item["runtime"] == runtime)
+        sandbox_path(artifact["path"])
+        binary = {"xray": "xray", "hysteria2": "hysteria"}[runtime]
+        sandbox_path(str(root / "usr/local/bin" / binary)).write_text("stub " + binary)
+        sys.exit(0)
     if args[0] != "register":
         raise RuntimeError("Unexpected node-agent command")
     if os.environ.get("INSTALL_TEST_REGISTER_FAIL"):
