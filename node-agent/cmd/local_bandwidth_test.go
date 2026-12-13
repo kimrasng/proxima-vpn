@@ -14,9 +14,8 @@ import (
 )
 
 func TestLocalBandwidthNoControlPlaneAndRateBound(t *testing.T) {
-	l := newLocalBandwidth()
 	clock := time.Unix(1000, 0)
-	l.now = func() time.Time { return clock }
+	l := devicebandwidth.NewLocalLimiter(func() time.Time { return clock })
 	ctx := context.Background()
 
 	// Unknown rates (no valid generation yet) fail closed.
@@ -96,7 +95,7 @@ func TestDeviceConfigSharedPortUsesExplicitRate(t *testing.T) {
 }
 
 func TestSharedPortRateAppliedToRealSOCKSTraffic(t *testing.T) {
-	limiter := newLocalBandwidth()
+	limiter := devicebandwidth.NewLocalLimiter(nil)
 	limited := make(chan struct{}, 1)
 	permit := func(ctx context.Context, id string, direction devicebandwidth.Direction, size int) (devicebandwidth.PermitResponse, error) {
 		result, err := limiter.Permit(ctx, id, direction, size)

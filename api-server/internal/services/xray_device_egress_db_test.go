@@ -264,3 +264,30 @@ func TestDeviceEgressGenerateConfigCompatibilityPortCollision(t *testing.T) {
 		})
 	}
 }
+
+func TestAuxiliaryOnlyNodeDoesNotGenerateVLESSSpeedTiers(t *testing.T) {
+	pool, ctx := openEvictionPool(t)
+	nodeID, deviceID := seedEvictionFixture(t, ctx, pool)
+	if _, err := pool.Exec(ctx,
+		`UPDATE plans SET speed_limit = 25 WHERE id =
+		 (SELECT u.plan_id FROM users u JOIN devices d ON d.user_id = u.id WHERE d.xray_uuid = $1)`, deviceID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	for _, protocol := range []string{"wireguard", "hysteria2"} {
+		if _, err := pool.Exec(ctx, `UPDATE inbounds SET protocol = $2 WHERE node_id = $1`, nodeID, protocol); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := NewXrayConfigService(pool).GenerateConfig(ctx, nodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg xrayConfig
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if len(cfg.Inbounds) != 1 || cfg.Inbounds[0].Tag != "api" || len(cfg.DeviceRates) != 0 {
+			t.Fatalf("%s-only Exit opened an Xray device inbound: %+v", protocol, cfg.Inbounds)
+		}
+	}
+}

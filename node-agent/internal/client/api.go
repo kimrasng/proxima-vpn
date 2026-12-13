@@ -88,6 +88,8 @@ type HeartbeatPayload struct {
 	ConfigHash      string            `json:"config_hash,omitempty"`
 	XrayRunning     bool              `json:"xray_running"`
 	AppliedInbounds map[string]string `json:"applied_inbounds,omitempty"`
+	MeteredInbounds map[string]string `json:"metered_inbounds,omitempty"`
+	ShapedInbounds  map[string]string `json:"shaped_inbounds,omitempty"`
 	// Reports whether tc shaping is in force. Without this a node that cannot
 	// run tc serves speed-limited users at full rate and nothing says so.
 	ShapingMode  string `json:"shaping_mode,omitempty"`
@@ -115,6 +117,8 @@ type NodeStatus struct {
 	ConfigHash        string
 	XrayRunning       bool
 	AppliedInbounds   map[string]string
+	MeteredInbounds   map[string]string
+	ShapedInbounds    map[string]string
 	ShapingOK         bool
 	ShapingTiers      int
 	ShapingError      string
@@ -280,6 +284,8 @@ func (c *APIClient) SendHeartbeatWithClosures(ctx context.Context, cpu, memory, 
 		ConfigHash:      status.ConfigHash,
 		XrayRunning:     status.XrayRunning,
 		AppliedInbounds: status.AppliedInbounds,
+		MeteredInbounds: status.MeteredInbounds,
+		ShapedInbounds:  status.ShapedInbounds,
 		ShapingMode:     status.ShapingMode,
 		ShapingOK:       status.ShapingOK,
 		ShapingTiers:    status.ShapingTiers,
@@ -406,12 +412,15 @@ func (c *APIClient) CheckXrayUpdate(ctx context.Context, currentVersion string) 
 type WireGuardPeer struct {
 	PublicKey  string `json:"public_key"`
 	AllowedIPs string `json:"allowed_ips"`
+	UUID       string `json:"xray_uuid,omitempty"`
+	Metered    bool   `json:"metered,omitempty"`
+	SpeedMbps  int    `json:"speed_mbps,omitempty"`
 }
 
 // GetWireGuardPeers fetches the current set of eligible WireGuard peers from
 // the server.
-func (c *APIClient) GetWireGuardPeers(ctx context.Context) ([]WireGuardPeer, error) {
-	url := fmt.Sprintf("%s/api/v1/nodes/%s/wireguard/peers", c.serverURL, c.nodeID)
+func (c *APIClient) GetWireGuardPeers(ctx context.Context, meteringReady, shapingReady bool) ([]WireGuardPeer, error) {
+	url := fmt.Sprintf("%s/api/v1/nodes/%s/wireguard/peers?metering_ready=%t&shaping_ready=%t", c.serverURL, c.nodeID, meteringReady, shapingReady)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create wireguard peers request: %w", err)
@@ -519,10 +528,16 @@ func (c *APIClient) GetExitRules(ctx context.Context) ([]nodeprov.ExitRule, erro
 	return rules, nil
 }
 
-// GetHysteria2Users fetches the current set of xray_uuids eligible to
+type Hysteria2User struct {
+	UUID      string `json:"xray_uuid"`
+	Metered   bool   `json:"metered,omitempty"`
+	SpeedMbps int    `json:"speed_mbps,omitempty"`
+}
+
+// GetHysteria2Users fetches the current devices eligible to
 // authenticate against this node's Hysteria2 server.
-func (c *APIClient) GetHysteria2Users(ctx context.Context) ([]string, error) {
-	url := fmt.Sprintf("%s/api/v1/nodes/%s/hysteria2/users", c.serverURL, c.nodeID)
+func (c *APIClient) GetHysteria2Users(ctx context.Context, meteringReady, shapingReady bool) ([]Hysteria2User, error) {
+	url := fmt.Sprintf("%s/api/v1/nodes/%s/hysteria2/users?metering_ready=%t&shaping_ready=%t", c.serverURL, c.nodeID, meteringReady, shapingReady)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create hysteria2 users request: %w", err)
@@ -540,11 +555,25 @@ func (c *APIClient) GetHysteria2Users(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("get hysteria2 users failed (status %d): %s", resp.StatusCode, string(body))
 	}
 
-	var uuids []string
-	if err := json.NewDecoder(resp.Body).Decode(&uuids); err != nil {
+	var payload json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("decode hysteria2 users: %w", err)
 	}
-	return uuids, nil
+	var users []Hysteria2User
+	if err := json.Unmarshal(payload, &users); err == nil {
+		return users, nil
+	}
+	// A control plane deployed before metering ignores the query parameter
+	// and still returns an array of credential strings.
+	var legacy []string
+	if err := json.Unmarshal(payload, &legacy); err != nil {
+		return nil, fmt.Errorf("decode legacy hysteria2 users: %w", err)
+	}
+	users = make([]Hysteria2User, 0, len(legacy))
+	for _, id := range legacy {
+		users = append(users, Hysteria2User{UUID: id})
+	}
+	return users, nil
 }
 
 func (c *APIClient) SendStats(ctx context.Context, batchID string, stats []TrafficStat, onlineUUIDs []string, onlineIPs map[string][]OnlineIP) error {

@@ -21,8 +21,8 @@ const limitedDeviceConfig = `{"inbounds":[{"protocol":"vless","tag":"vless-in","
 
 func TestDeviceEgressRateChangesAndRollback(t *testing.T) {
 	egress := newDeviceEgress(func([]devicebandwidth.Credential) error { return nil })
-	limiter := newLocalBandwidth()
-	egress.setRates = limiter.SetRates
+	var configuredRates map[string]int
+	egress.setRates = func(rates map[string]int) { configuredRates = rates }
 	config := func(rate int) []byte {
 		return []byte(strings.Replace(limitedDeviceConfig, `{"inbounds"`, fmt.Sprintf(`{"proxima_device_rates":{"uuid-a":%d},"inbounds"`, rate), 1))
 	}
@@ -34,7 +34,7 @@ func TestDeviceEgressRateChangesAndRollback(t *testing.T) {
 		if bytes.Contains(runtime, []byte("proxima_device_rates")) {
 			t.Fatal("metadata leaked to Xray")
 		}
-		if got := limiter.rates["uuid-a"]; got != rate {
+		if got := configuredRates["uuid-a"]; got != rate {
 			t.Fatalf("rate = %d, want %d", got, rate)
 		}
 	}

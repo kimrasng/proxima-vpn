@@ -5,6 +5,8 @@ Toolchain: Go 1.26.8. No upstream source tree is vendored.
 
 `patches/0001-precise-history.patch` changes the application startup, core config,
 authenticated QUIC owner, TCP request owner, and UDP association lifetime.
+`patches/0002-device-bandwidth.patch` connects the accepted userpass identity to
+the shared node-local limiter for TCP and UDP.
 `overlay/` supplies the small additional Go implementations and regression tests.
 The application imports the existing shared `pkg/connectionhistory` exporter and
 `pkg/nodeprov` wire contract through a staging-only module replacement.
@@ -51,6 +53,8 @@ The normal command stays `hysteria server --config ...`.
 - Optional `PROXIMA_HISTORY_INBOUND_TAG` selects the binding-manifest tag; the
   default is `hysteria2`.
 - `hysteria history-capabilities` emits the shared machine-readable hello schema.
+- `hysteria device-bandwidth-capabilities` prints `device-bandwidth-v1`. The
+  node agent checks it before provisioning devices with per-device speed limits.
 - Collection begins OFF. The collector uses shared hello/resume/apply/ACK
   framing. ON/OFF never modifies Hysteria config or restarts the runtime.
 

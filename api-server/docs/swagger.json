@@ -3795,7 +3795,7 @@
                         "BearerAuth": []
                     }
                 ],
-                "description": "Lists applied, permitted routes for the authenticated subscriber. These connection methods require a plan without speed or traffic limits.",
+                "description": "Lists applied, permitted routes for the authenticated subscriber. Routes must support the plan's traffic allowance and per-device speed limit.",
                 "produces": [
                     "application/json"
                 ],

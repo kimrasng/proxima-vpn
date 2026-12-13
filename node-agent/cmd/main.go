@@ -233,7 +233,7 @@ func runCmd() *cobra.Command {
 			// Speed limits are enforced locally on this node: the panel only
 			// distributes plan rates via config. No per-chunk control-plane
 			// round trip sits in the direct-mode data path.
-			limiter := newLocalBandwidth()
+			limiter := devicebandwidth.NewLocalLimiter(nil)
 			egressServer := deviceegress.NewWithDialer(limiter.Permit, egressDialer())
 			egressServer.SetAdmitter(apiClient.AdmitDevice)
 			egressServer.SetSourceAdmitter(apiClient.AdmitSource)
@@ -325,7 +325,7 @@ func runCmd() *cobra.Command {
 			inboundsDone := make(chan struct{})
 			go func() {
 				defer close(inboundsDone)
-				inboundsPollLoop(ctx, apiClient, history, &state.auxiliary)
+				inboundsPollLoop(ctx, apiClient, history, &state.auxiliary, collector)
 			}()
 			go policyPollLoop(ctx, role, apiClient, policyManager)
 			go updateCheckLoop(ctx, updater.NewUpdater(version, "", cfg.ServerURL, cfg.NodeID, cfg.APIKey))
@@ -736,7 +736,7 @@ func heartbeatLoop(ctx context.Context, apiClient *client.APIClient, runner *xra
 				status.ShapingTiers = shapingCount
 				status.ShapingError = shapingErr
 				status.ShapingMode = shapingMode
-				status.AppliedInbounds = state.auxiliary.snapshot()
+				status.AppliedInbounds, status.MeteredInbounds, status.ShapedInbounds = state.auxiliary.snapshot()
 			}
 			if runner != nil {
 				status.XrayVersion = xrayVersion.Get()
@@ -1285,56 +1285,82 @@ func applyShaping(config []byte, state *nodeState) {
 const relayRulePollInterval = 30 * time.Second
 
 type appliedInbound struct {
-	id      string
-	hash    string
-	running func() bool
+	id       string
+	hash     string
+	protocol string
+	running  func() bool
+	shaped   bool
 }
 
 type auxiliaryReport struct {
-	mu       sync.RWMutex
-	inbounds []appliedInbound
+	mu               sync.RWMutex
+	inbounds         []appliedInbound
+	wireGuardMetered bool
+	hysteriaMetered  bool
 }
 
-func (r *auxiliaryReport) replace(inbounds []appliedInbound) {
+func (r *auxiliaryReport) replace(inbounds []appliedInbound, wireGuardMetered, hysteriaMetered bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.inbounds = inbounds
+	r.wireGuardMetered, r.hysteriaMetered = wireGuardMetered, hysteriaMetered
 }
 
-func (r *auxiliaryReport) snapshot() map[string]string {
+func (r *auxiliaryReport) metering(wireGuard, hysteria bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.wireGuardMetered, r.hysteriaMetered = wireGuard, hysteria
+}
+
+func (r *auxiliaryReport) snapshot() (applied, metered, shaped map[string]string) {
 	r.mu.RLock()
-	inbounds := r.inbounds
-	r.mu.RUnlock()
-	result := make(map[string]string, len(inbounds))
-	for _, inbound := range inbounds {
+	defer r.mu.RUnlock()
+	applied = make(map[string]string, len(r.inbounds))
+	metered = make(map[string]string, len(r.inbounds))
+	shaped = make(map[string]string, len(r.inbounds))
+	for _, inbound := range r.inbounds {
 		if inbound.running() {
-			result[inbound.id] = inbound.hash
+			applied[inbound.id] = inbound.hash
+			if inbound.shaped {
+				shaped[inbound.id] = inbound.hash
+			}
+			if (inbound.protocol == "wireguard" && r.wireGuardMetered) || (inbound.protocol == "hysteria2" && r.hysteriaMetered) {
+				metered[inbound.id] = inbound.hash
+			}
 		}
 	}
-	return result
+	return applied, metered, shaped
 }
 
 type auxiliaryRuntimes struct {
-	hysteria       *process.Hysteria2Manager
-	hysteriaUsers  []string
-	hysteriaHash   string
-	hysteriaTLS    process.Hysteria2TLS
-	wireGuard      *process.WireGuardManager
-	wireGuardHash  string
-	wireGuardPeers map[string]process.WireGuardPeer
+	hysteria        *process.Hysteria2Manager
+	hysteriaHash    string
+	hysteriaTLS     process.Hysteria2TLS
+	hysteriaRates   map[string]int
+	hysteriaShaped  bool
+	wireGuard       *process.WireGuardManager
+	wireGuardHash   string
+	wireGuardPeers  map[string]process.WireGuardPeer
+	wireGuardShaped bool
+	traffic         auxiliaryTraffic
 }
 
-func inboundsPollLoop(ctx context.Context, apiClient *client.APIClient, history *connectionHistory, report *auxiliaryReport) {
-	var runtimes auxiliaryRuntimes
+func inboundsPollLoop(ctx context.Context, apiClient *client.APIClient, history *connectionHistory, report *auxiliaryReport, collector *stats.Collector) {
+	runtimes := auxiliaryRuntimes{traffic: auxiliaryTraffic{collector: collector}}
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
+	trafficTicker := time.NewTicker(stats.DefaultInterval)
+	defer trafficTicker.Stop()
 
 	runtimes.apply(ctx, apiClient, history, report)
 
 	for {
 		select {
 		case <-ctx.Done():
-			report.replace(nil)
+			report.replace(nil, false, false)
+			flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			runtimes.collectTraffic(flushCtx, report)
+			cancel()
 			if err := history.Close(); err != nil {
 				log.Printf("connection history shutdown: %v", err)
 			}
@@ -1347,13 +1373,19 @@ func inboundsPollLoop(ctx context.Context, apiClient *client.APIClient, history 
 			return
 		case <-ticker.C:
 			runtimes.apply(ctx, apiClient, history, report)
+		case <-trafficTicker.C:
+			runtimes.collectTraffic(ctx, report)
 		}
 	}
 }
 
 func (r *auxiliaryRuntimes) apply(ctx context.Context, apiClient *client.APIClient, history *connectionHistory, report *auxiliaryReport) {
+	r.collectTraffic(ctx, report)
 	var applied []appliedInbound
-	defer func() { report.replace(applied) }()
+	defer func() {
+		wireGuard, hysteria := r.traffic.readiness()
+		report.replace(applied, wireGuard, hysteria)
+	}()
 	inbounds, err := apiClient.GetInbounds(ctx)
 	if err != nil {
 		log.Printf("inbounds poll: %v", err)
@@ -1361,6 +1393,7 @@ func (r *auxiliaryRuntimes) apply(ctx context.Context, apiClient *client.APIClie
 	}
 
 	var hy2Inbound, wgInbound *client.InboundConfig
+	var hasXrayInbound bool
 
 	for i := range inbounds {
 		ib := &inbounds[i]
@@ -1376,6 +1409,8 @@ func (r *auxiliaryRuntimes) apply(ctx context.Context, apiClient *client.APIClie
 			if wgInbound == nil {
 				wgInbound = ib
 			}
+		default:
+			hasXrayInbound = true
 		}
 	}
 
@@ -1385,17 +1420,21 @@ func (r *auxiliaryRuntimes) apply(ctx context.Context, apiClient *client.APIClie
 			r.hysteria.SetHistorySocket(history.socket("hysteria2"))
 		}
 
-		if err := r.reconcileHysteria2(ctx, apiClient, hy2Inbound, history); err != nil {
+		if err := r.reconcileHysteria2(ctx, apiClient, hy2Inbound, history, !hasXrayInbound); err != nil {
 			log.Printf("hysteria2 reconcile: %v", err)
 		} else {
-			applied = append(applied, appliedInbound{hy2Inbound.ID, r.hysteriaHash, r.hysteria.IsRunning})
+			applied = append(applied, appliedInbound{
+				id: hy2Inbound.ID, hash: r.hysteriaHash, protocol: "hysteria2",
+				running: r.hysteria.IsRunning, shaped: r.hysteriaShaped,
+			})
 		}
 	} else if r.hysteria != nil && r.hysteria.IsRunning() {
 		if err := r.hysteria.Stop(); err != nil {
 			log.Printf("hysteria2 stop: %v", err)
 		} else {
 			log.Println("hysteria2 stopped (no enabled inbound)")
-			r.hysteriaUsers = nil
+			r.traffic.resetHysteria(nil)
+			r.hysteriaShaped, r.hysteriaRates = false, nil
 			history.setHysteriaShared(false)
 		}
 	}
@@ -1406,8 +1445,11 @@ func (r *auxiliaryRuntimes) apply(ctx context.Context, apiClient *client.APIClie
 		}
 		if err := r.reconcileWireGuard(ctx, wgInbound, history); err != nil {
 			log.Printf("wireguard reconcile: %v", err)
-		} else if syncWireGuardPeers(ctx, apiClient, r.wireGuard, r.wireGuardPeers, history) {
-			applied = append(applied, appliedInbound{wgInbound.ID, r.wireGuardHash, r.wireGuard.IsRunning})
+		} else if r.syncWireGuardPeers(ctx, apiClient, history) {
+			applied = append(applied, appliedInbound{
+				id: wgInbound.ID, hash: r.wireGuardHash, protocol: "wireguard",
+				running: r.wireGuard.IsRunning, shaped: r.wireGuardShaped,
+			})
 		}
 	} else if r.wireGuard != nil {
 		if err := history.freezeWireGuard(ctx); err != nil {
@@ -1419,6 +1461,8 @@ func (r *auxiliaryRuntimes) apply(ctx context.Context, apiClient *client.APIClie
 		} else {
 			log.Println("wireguard stopped (no enabled inbound)")
 			r.wireGuard, r.wireGuardPeers = nil, nil
+			r.wireGuardShaped = false
+			r.traffic.resetWireGuard()
 		}
 	}
 	if err := history.sync(inbounds); err != nil {
@@ -1426,12 +1470,27 @@ func (r *auxiliaryRuntimes) apply(ctx context.Context, apiClient *client.APIClie
 	}
 }
 
-func (r *auxiliaryRuntimes) reconcileHysteria2(ctx context.Context, apiClient *client.APIClient, ib *client.InboundConfig, history *connectionHistory) error {
-	wantUsers, err := apiClient.GetHysteria2Users(ctx)
+func (r *auxiliaryRuntimes) reconcileHysteria2(ctx context.Context, apiClient *client.APIClient, ib *client.InboundConfig, history *connectionHistory, dedicatedRateBudget bool) error {
+	metering := r.traffic.hysteriaReady
+	// An older mixed node can still have VLESS clients with the same UUID.
+	// Their budgets are separate until both runtimes can share a limiter.
+	shaping := dedicatedRateBudget && r.hysteria.SupportsDeviceBandwidth(ctx)
+	users, err := apiClient.GetHysteria2Users(ctx, metering, shaping)
 	if err != nil {
 		return err
 	}
-	slices.Sort(wantUsers)
+	policy := make(map[string]bool, len(users))
+	rates := make(map[string]int)
+	for _, user := range users {
+		if user.SpeedMbps > 0 {
+			if !shaping {
+				continue
+			}
+			rates[user.UUID] = user.SpeedMbps
+		}
+		policy[user.UUID] = user.Metered
+	}
+	wantUsers := slices.Sorted(maps.Keys(policy))
 	nodeTLS, err := apiClient.GetTLSDomain(ctx)
 	if err != nil {
 		return err
@@ -1442,6 +1501,7 @@ func (r *auxiliaryRuntimes) reconcileHysteria2(ctx context.Context, apiClient *c
 		return err
 	}
 	cfg := buildHysteria2Config(ib.Port, []client.InboundConfig{*ib}, wantUsers)
+	cfg.DeviceRates = rates
 	if nodeTLS.CertFile != "" && nodeTLS.KeyFile != "" {
 		cfg.TLS = process.Hysteria2TLS{Cert: nodeTLS.CertFile, Key: nodeTLS.KeyFile}
 	}
@@ -1464,8 +1524,15 @@ func (r *auxiliaryRuntimes) reconcileHysteria2(ctx context.Context, apiClient *c
 			"reject(::)", "reject(::1)", "reject(fc00::/7)", "reject(fe80::/10)", "reject(ff00::/8)",
 		}}
 	}
-	if r.hysteria.IsRunning() && hash == r.hysteriaHash && cfg.TLS == r.hysteriaTLS && slices.Equal(wantUsers, r.hysteriaUsers) {
+	if r.hysteria.IsRunning() && hash == r.hysteriaHash && cfg.TLS == r.hysteriaTLS &&
+		maps.Equal(policy, r.traffic.hysteriaUsers) && maps.Equal(rates, r.hysteriaRates) {
+		r.traffic.hysteriaAdmitting = metering
+		r.hysteriaShaped = shaping
 		return nil
+	}
+	cfg.Traffic, err = process.NewHysteria2TrafficStats()
+	if err != nil {
+		return err
 	}
 	if err := r.hysteria.UpdateConfig(cfg); err != nil {
 		return err
@@ -1475,7 +1542,11 @@ func (r *auxiliaryRuntimes) reconcileHysteria2(ctx context.Context, apiClient *c
 			return err
 		}
 	}
-	r.hysteriaHash, r.hysteriaUsers, r.hysteriaTLS = hash, wantUsers, cfg.TLS
+	r.hysteriaHash, r.hysteriaTLS = hash, cfg.TLS
+	r.hysteriaRates, r.hysteriaShaped = rates, shaping
+	r.traffic.resetHysteria(cfg.Traffic)
+	r.traffic.hysteriaUsers = policy
+	r.traffic.hysteriaAdmitting = metering
 	history.setHysteriaShared(cfg.Auth != nil && cfg.Auth.Type == "password" && len(wantUsers) == 0)
 	return nil
 }
@@ -1508,6 +1579,8 @@ func (r *auxiliaryRuntimes) reconcileWireGuard(ctx context.Context, ib *client.I
 		return err
 	}
 	r.wireGuardHash, r.wireGuardPeers = hash, map[string]process.WireGuardPeer{}
+	r.wireGuardShaped = false
+	r.traffic.resetWireGuard()
 	return nil
 }
 
@@ -1517,19 +1590,46 @@ func (r *auxiliaryRuntimes) reconcileWireGuard(ctx context.Context, ib *client.I
 // wireguard.go) only for what changed. This runs every inboundsPollLoop tick
 // (30s) so suspensions/expiries/new devices reach the interface without a
 // full wg-quick restart.
-func syncWireGuardPeers(ctx context.Context, apiClient *client.APIClient, wg *process.WireGuardManager, applied map[string]process.WireGuardPeer, history *connectionHistory) bool {
-	peers, err := apiClient.GetWireGuardPeers(ctx)
+func (r *auxiliaryRuntimes) syncWireGuardPeers(ctx context.Context, apiClient *client.APIClient, history *connectionHistory) bool {
+	wg, applied := r.wireGuard, r.wireGuardPeers
+	if !r.traffic.wireGuardReady {
+		r.sampleWireGuard(ctx)
+	}
+	metering := r.traffic.wireGuardReady
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	checkErr := wg.CheckSpeedLimits(checkCtx)
+	cancel()
+	shaping := checkErr == nil
+	if checkErr != nil && r.wireGuardShaped {
+		r.stopWireGuardOnShapingError(ctx, history, checkErr)
+		return false
+	}
+	peers, err := apiClient.GetWireGuardPeers(ctx, metering, shaping)
 	if err != nil {
 		log.Printf("wireguard peers poll: %v", err)
 		return false
 	}
 
 	want := make(map[string]process.WireGuardPeer, len(peers))
+	identities := make(map[string]client.WireGuardPeer, len(peers))
+	rates := make(map[netip.Addr]int)
 	for _, p := range peers {
 		if p.PublicKey == "" || p.AllowedIPs == "" {
 			continue
 		}
+		if p.SpeedMbps > 0 {
+			if !shaping {
+				continue
+			}
+			prefix, err := netip.ParsePrefix(p.AllowedIPs)
+			if err != nil || !prefix.Addr().Is4() || prefix.Bits() != 32 || rates[prefix.Addr()] != 0 {
+				r.stopWireGuardOnShapingError(ctx, history, fmt.Errorf("invalid WireGuard device address for a speed limit"))
+				return false
+			}
+			rates[prefix.Addr()] = p.SpeedMbps
+		}
 		want[p.PublicKey] = process.WireGuardPeer{PublicKey: p.PublicKey, AllowedIPs: p.AllowedIPs}
+		identities[p.PublicKey] = p
 	}
 
 	if !maps.Equal(want, applied) {
@@ -1545,20 +1645,27 @@ func syncWireGuardPeers(ctx context.Context, apiClient *client.APIClient, wg *pr
 		}
 	}()
 
-	for pubkey := range applied {
-		if _, ok := want[pubkey]; ok {
+	for pubkey, old := range applied {
+		if next, ok := want[pubkey]; ok && old.AllowedIPs == next.AllowedIPs {
 			continue
 		}
 		if err := wg.RemovePeer(pubkey); err != nil {
 			log.Printf("wireguard remove peer: %v", err)
-			continue
+			return false
 		}
 		delete(applied, pubkey)
+		delete(r.traffic.wireGuardTotals, r.traffic.wireGuardIdentities[pubkey].UUID)
+		delete(r.traffic.wireGuardIdentities, pubkey)
+	}
+	if err := wg.ApplySpeedLimits(ctx, rates); err != nil {
+		r.stopWireGuardOnShapingError(ctx, history, err)
+		return false
 	}
 
 	added := 0
 	for pubkey, p := range want {
 		if existing, ok := applied[pubkey]; ok && existing.AllowedIPs == p.AllowedIPs {
+			r.traffic.wireGuardIdentities[pubkey] = identities[pubkey]
 			continue
 		}
 		if err := wg.AddPeer(p); err != nil {
@@ -1566,13 +1673,30 @@ func syncWireGuardPeers(ctx context.Context, apiClient *client.APIClient, wg *pr
 			continue
 		}
 		applied[pubkey] = p
+		r.traffic.wireGuardIdentities[pubkey] = identities[pubkey]
 		added++
 	}
 
 	if added > 0 || len(applied) != len(want) {
 		log.Printf("wireguard peers synced: %d active", len(applied))
 	}
-	return maps.Equal(want, applied)
+	ok := maps.Equal(want, applied)
+	r.traffic.wireGuardAdmitting = ok && metering
+	r.wireGuardShaped = ok && shaping
+	return ok
+}
+
+// Do not keep peers sending at an old or unrestricted rate after the kernel
+// rejects a policy update.
+func (r *auxiliaryRuntimes) stopWireGuardOnShapingError(ctx context.Context, history *connectionHistory, cause error) {
+	log.Printf("wireguard speed policy: %v", cause)
+	if err := history.freezeWireGuard(ctx); err != nil {
+		log.Printf("wireguard history freeze: %v", err)
+	}
+	if err := r.wireGuard.Stop(); err != nil {
+		log.Printf("wireguard stop after speed policy error: %v", err)
+	}
+	r.wireGuardShaped = false
 }
 
 // buildHysteria2Config builds a per-user Hysteria2 server config: each

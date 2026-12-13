@@ -1,0 +1,74 @@
+diff --git a/app/cmd/server.go b/app/cmd/server.go
+index 712d2ee..57d60a9 100644
+--- a/app/cmd/server.go
++++ b/app/cmd/server.go
+@@ -82,6 +82,7 @@ type serverConfig struct {
+ 	Mimic                 mimicConfig                 `mapstructure:"mimic"`
+ 	Congestion            serverConfigCongestion      `mapstructure:"congestion"`
+ 	Bandwidth             serverConfigBandwidth       `mapstructure:"bandwidth"`
++	ProximaDeviceRates    map[string]int              `mapstructure:"proximaDeviceRates"`
+ 	IgnoreClientBandwidth bool                        `mapstructure:"ignoreClientBandwidth"`
+ 	SpeedTest             bool                        `mapstructure:"speedTest"`
+ 	DisableUDP            bool                        `mapstructure:"disableUDP"`
+@@ -1676,6 +1677,7 @@ func (c *serverConfig) Config() (*server.Config, error) {
+ 		c.fillDisableUDP,
+ 		c.fillUDPIdleTimeout,
+ 		c.fillAuthenticator,
++		c.fillDeviceBandwidth,
+ 		c.fillEventLogger,
+ 		c.fillTrafficLogger,
+ 		c.fillMasqHandler,
+diff --git a/core/server/config.go b/core/server/config.go
+index c2688bb..4bb11ab 100644
+--- a/core/server/config.go
++++ b/core/server/config.go
+@@ -35,6 +35,7 @@ type Config struct {
+ 	Outbound              Outbound
+ 	CongestionConfig      CongestionConfig
+ 	BandwidthConfig       BandwidthConfig
++	DeviceBandwidth       *DeviceBandwidth
+ 	IgnoreClientBandwidth bool
+ 	DisableUDP            bool
+ 	UDPIdleTimeout        time.Duration
+diff --git a/core/server/server.go b/core/server/server.go
+index 0d20c69..f2a34f2 100644
+--- a/core/server/server.go
++++ b/core/server/server.go
+@@ -263,7 +263,7 @@ func (h *h3sHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 				go func() {
+ 					defer h.children.Done()
+ 					sm := newUDPSessionManager(
+-						&udpIOImpl{h.conn, id, h.config.TrafficLogger, h.config.RequestHook, h.config.Outbound, h.config.History, h.historyTunnel},
++						&udpIOImpl{h.conn, id, h.config.TrafficLogger, h.config.RequestHook, h.config.Outbound, h.config.History, h.historyTunnel, h.config.DeviceBandwidth},
+ 						&udpEventLoggerImpl{h.conn, id, h.config.EventLogger},
+ 						h.config.UDPIdleTimeout,
+ 					)
+@@ -380,6 +380,7 @@ func (h *h3sHandler) handleTCPRequest(stream *utils.QStream) {
+ 		}
+ 		return
+ 	}
++	tConn = h.config.DeviceBandwidth.tcp(h.conn.Context(), h.authID, tConn)
+ 	if !hooked {
+ 		_ = protocol.WriteTCPResponse(stream, true, "Connected")
+ 	}
+@@ -436,6 +437,7 @@ type udpIOImpl struct {
+ 	Outbound      Outbound
+ 	History       *connectionhistory.Observer
+ 	Tunnel        *connectionhistory.Tunnel
++	Bandwidth     *DeviceBandwidth
+ }
+ 
+ func (io *udpIOImpl) ReceiveMessage() (*protocol.UDPMessage, error) {
+@@ -488,7 +490,11 @@ func (io *udpIOImpl) Hook(packets [][]byte, reqAddr *string) (bool, error) {
+ }
+ 
+ func (io *udpIOImpl) UDP(reqAddr string) (UDPConn, error) {
+-	return io.Outbound.UDP(reqAddr)
++	target, err := io.Outbound.UDP(reqAddr)
++	if err != nil {
++		return nil, err
++	}
++	return io.Bandwidth.udp(io.Conn.Context(), io.AuthID, target), nil
+ }
+ 
+ func (io *udpIOImpl) CheckUDP(reqAddr string) error {

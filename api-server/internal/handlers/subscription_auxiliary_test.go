@@ -69,12 +69,49 @@ func TestWireGuardPortalProfiles(t *testing.T) {
 	auxiliaryRequest(t, f.app, "GET", f.path[:strings.LastIndex(f.path, "/")+1]+device.ID+"?format=wireguard", "", 404)
 	auxiliaryRequest(t, f.app, "GET", "/wireguard/"+device.ID+"?route_id="+crypto.NewUUID(), "", 404)
 
+	setAuxiliaryTestQuota(t, f)
+	auxiliaryRequest(t, f.app, "GET", profile, "", 404)
+	for _, path := range []string{"/peers", "/peers?metering_ready=false"} {
+		if peers := string(auxiliaryRequest(t, f.app, "GET", path, "", 200)); peers != "[]" {
+			t.Fatalf("unmetered agent admitted the capped peer: %s", peers)
+		}
+	}
+	markAuxiliaryTestMetered(t, f)
+	auxiliaryRequest(t, f.app, "GET", profile, "", 200)
+	var meteredPeers []wireGuardPeerEntry
+	if err := json.Unmarshal(auxiliaryRequest(t, f.app, "GET", "/peers?metering_ready=true", "", 200), &meteredPeers); err != nil {
+		t.Fatal(err)
+	}
+	if len(meteredPeers) != 1 || !meteredPeers[0].Metered || meteredPeers[0].PublicKey != device.WGPublicKey || meteredPeers[0].UUID == "" {
+		t.Fatal("metered peer lacks its accounting identity")
+	}
+	exhaustAuxiliaryTestQuota(t, f, meteredPeers[0].UUID)
+	auxiliaryRequest(t, f.app, "GET", profile, "", 404)
+	if peers := string(auxiliaryRequest(t, f.app, "GET", "/peers?metering_ready=true", "", 200)); peers != "[]" {
+		t.Fatal("WireGuard peer remained eligible after exhausting the traffic allowance")
+	}
+	if _, err := f.pool.Exec(t.Context(), `UPDATE plans SET traffic_limit = NULL WHERE id = $1`, f.planID); err != nil {
+		t.Fatal(err)
+	}
+
 	if _, err := f.pool.Exec(t.Context(), `UPDATE plans SET speed_limit = 5 WHERE id = $1`, f.planID); err != nil {
 		t.Fatal(err)
 	}
 	auxiliaryRequest(t, f.app, "GET", profile, "", 404)
 	if peers := string(auxiliaryRequest(t, f.app, "GET", "/peers", "", 200)); peers != "[]" {
 		t.Fatal("a speed-limited plan was admitted to WireGuard")
+	}
+	if peers := string(auxiliaryRequest(t, f.app, "GET", "/peers?metering_ready=true&shaping_ready=false", "", 200)); peers != "[]" {
+		t.Fatal("an unshaped agent received a speed-limited WireGuard peer")
+	}
+	markAuxiliaryTestShaped(t, f)
+	auxiliaryRequest(t, f.app, "GET", profile, "", 200)
+	var speedPeers []wireGuardPeerEntry
+	if err := json.Unmarshal(auxiliaryRequest(t, f.app, "GET", "/peers?metering_ready=false&shaping_ready=true", "", 200), &speedPeers); err != nil {
+		t.Fatal(err)
+	}
+	if len(speedPeers) != 1 || speedPeers[0].SpeedMbps != 5 || speedPeers[0].Metered {
+		t.Fatalf("shaped agent expected one speed-limited WireGuard peer: %+v", speedPeers)
 	}
 	if _, err := f.pool.Exec(t.Context(), `UPDATE plans SET speed_limit = NULL WHERE id = $1`, f.planID); err != nil {
 		t.Fatal(err)
@@ -90,10 +127,15 @@ func TestHysteria2PortalProfileMatchesReadiness(t *testing.T) {
 	f := newSubscriptionHTTPFixture(t, chainTestDB(t))
 	seedAuxiliarySubscription(t, f, "hysteria2", json.RawMessage(`{}`), "exit.example.test")
 	handler := NewSubscriptionHandler(f.pool, 3600)
+	nodeHandler := NewNodeAgentHandler(f.pool, nil, services.ManagedEntryDNSIntentConfig{})
 	userID := auxiliaryTestUser(t, f)
 	f.app.Get("/options", func(c *fiber.Ctx) error {
 		c.Locals("user_id", userID)
 		return handler.ConnectionOptions(c)
+	})
+	f.app.Get("/hysteria2/users", func(c *fiber.Ctx) error {
+		c.Locals("node_id", f.exitID)
+		return nodeHandler.GetHysteria2Users(c)
 	})
 	profile := "/sub/" + strings.Split(f.path, "/")[2] + "/sing-box?protocol=hysteria2"
 	if body := string(auxiliaryRequest(t, f.app, "GET", "/options", "", 200)); !strings.Contains(body, `"hysteria2":true`) {
@@ -104,6 +146,48 @@ func TestHysteria2PortalProfileMatchesReadiness(t *testing.T) {
 		!strings.Contains(config, `"server": "`+f.entryHost+`"`) || !strings.Contains(config, `"type": "tun"`) || strings.Contains(config, `"type": "vless"`) {
 		t.Fatal("the profile must use Hysteria2 on the relay and verify the exit certificate")
 	}
+	setAuxiliaryTestQuota(t, f)
+	auxiliaryRequest(t, f.app, "GET", profile, "", 503)
+	var legacyUsers []string
+	if err := json.Unmarshal(auxiliaryRequest(t, f.app, "GET", "/hysteria2/users", "", 200), &legacyUsers); err != nil || len(legacyUsers) != 1 {
+		t.Fatalf("legacy Hysteria2 credential format changed: %v", err)
+	}
+	if users := string(auxiliaryRequest(t, f.app, "GET", "/hysteria2/users?metering_ready=false", "", 200)); users != "[]" {
+		t.Fatal("new agent without metering admitted a capped Hysteria2 device")
+	}
+	markAuxiliaryTestMetered(t, f)
+	auxiliaryRequest(t, f.app, "GET", profile, "", 200)
+	var meteredUsers []hysteria2UserEntry
+	if err := json.Unmarshal(auxiliaryRequest(t, f.app, "GET", "/hysteria2/users?metering_ready=true", "", 200), &meteredUsers); err != nil {
+		t.Fatal(err)
+	}
+	if len(meteredUsers) != 1 || !meteredUsers[0].Metered || meteredUsers[0].UUID != legacyUsers[0] {
+		t.Fatal("metered Hysteria2 device lacks its accounting identity")
+	}
+	exhaustAuxiliaryTestQuota(t, f, meteredUsers[0].UUID)
+	auxiliaryRequest(t, f.app, "GET", profile, "", 403)
+	if users := string(auxiliaryRequest(t, f.app, "GET", "/hysteria2/users?metering_ready=true", "", 200)); users != "[]" {
+		t.Fatal("Hysteria2 device remained eligible after exhausting the traffic allowance")
+	}
+	if _, err := f.pool.Exec(t.Context(), `UPDATE plans SET traffic_limit = NULL WHERE id = $1`, f.planID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(t.Context(), `UPDATE plans SET speed_limit = 5 WHERE id = $1`, f.planID); err != nil {
+		t.Fatal(err)
+	}
+	auxiliaryRequest(t, f.app, "GET", profile, "", 503)
+	if users := string(auxiliaryRequest(t, f.app, "GET", "/hysteria2/users?metering_ready=true&shaping_ready=false", "", 200)); users != "[]" {
+		t.Fatal("an unshaped agent admitted a speed-limited Hysteria2 device")
+	}
+	markAuxiliaryTestShaped(t, f)
+	auxiliaryRequest(t, f.app, "GET", profile, "", 200)
+	var speedUsers []hysteria2UserEntry
+	if err := json.Unmarshal(auxiliaryRequest(t, f.app, "GET", "/hysteria2/users?metering_ready=false&shaping_ready=true", "", 200), &speedUsers); err != nil {
+		t.Fatal(err)
+	}
+	if len(speedUsers) != 1 || speedUsers[0].SpeedMbps != 5 || speedUsers[0].Metered {
+		t.Fatal("shaped agent expected one speed-limited Hysteria2 device")
+	}
 	if _, err := f.pool.Exec(t.Context(), `UPDATE nodes SET tls_domain = 'new.example.test' WHERE id = $1`, f.exitID); err != nil {
 		t.Fatal(err)
 	}
@@ -111,6 +195,34 @@ func TestHysteria2PortalProfileMatchesReadiness(t *testing.T) {
 		t.Fatalf("Hysteria2 profile was advertised before its certificate applied: %s", body)
 	}
 	auxiliaryRequest(t, f.app, "GET", profile, "", 503)
+}
+
+func setAuxiliaryTestQuota(t *testing.T, f subscriptionHTTPFixture) {
+	t.Helper()
+	if _, err := f.pool.Exec(t.Context(), `UPDATE plans SET traffic_limit = 100 WHERE id = $1`, f.planID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func markAuxiliaryTestMetered(t *testing.T, f subscriptionHTTPFixture) {
+	t.Helper()
+	if _, err := f.pool.Exec(t.Context(), `UPDATE nodes SET metered_inbounds = applied_inbounds WHERE id = $1`, f.exitID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func markAuxiliaryTestShaped(t *testing.T, f subscriptionHTTPFixture) {
+	t.Helper()
+	if _, err := f.pool.Exec(t.Context(), `UPDATE nodes SET shaped_inbounds = applied_inbounds WHERE id = $1`, f.exitID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func exhaustAuxiliaryTestQuota(t *testing.T, f subscriptionHTTPFixture, id string) {
+	t.Helper()
+	if _, err := accountStats(t.Context(), f.pool, f.exitID, crypto.NewUUID(), []statEntry{{XrayUUID: id, UpBytes: 60, DnBytes: 40}}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func seedAuxiliarySubscription(t *testing.T, f subscriptionHTTPFixture, protocol string, settings json.RawMessage, domain string) {
