@@ -41,7 +41,7 @@ import (
 // Topology per protocol (all addresses belong to namespaces the test owns):
 //
 //	host (API, Redis, Xray client) 169.254.22x.1 <-> 169.254.22x.2 agent namespace (Exit)
-//	agent namespace                192.0.2.1     <-> 192.0.2.2     target namespace (echo)
+//	agent namespace                11.0.0.1      <-> 11.0.0.2      target namespace (echo)
 //
 // TLS protocols use a certificate for the admin-requested domain, issued by a
 // test CA. It is placed where the agent's ACME manager looks, so the agent's
@@ -146,8 +146,11 @@ type xrayLiveLink struct {
 }
 
 const (
-	xrayLiveExitWAN   = "192.0.2.1"
-	xrayLiveTarget    = "192.0.2.2:8080"
+	// Xray filters IANA special-use ranges on the direct outbound. Both ends
+	// of this link are owned test namespaces with no default route.
+	xrayLiveExitWAN   = "11.0.0.1"
+	xrayLiveTargetIP  = "11.0.0.2"
+	xrayLiveTarget    = xrayLiveTargetIP + ":8080"
 	xrayLiveCertDir   = "/etc/node-agent/certs"
 	xrayLivePayloadSz = 256 << 10
 )
@@ -234,7 +237,7 @@ func testXrayRealAgentProtocol(t *testing.T, parent context.Context, env xrayLiv
 	historyLiveCommand(t, "ip", "-n", agentNS, "addr", "add", nodeIP+"/30", "dev", "api0")
 	historyLiveCommand(t, "ip", "-n", agentNS, "link", "set", "api0", "up")
 	historyLiveCommand(t, "ip", "link", "add", "wan0", "netns", agentNS, "type", "veth", "peer", "name", "uplink0", "netns", targetNS)
-	for _, end := range [][3]string{{agentNS, "wan0", xrayLiveExitWAN + "/30"}, {targetNS, "uplink0", "192.0.2.2/30"}} {
+	for _, end := range [][3]string{{agentNS, "wan0", xrayLiveExitWAN + "/30"}, {targetNS, "uplink0", xrayLiveTargetIP + "/30"}} {
 		historyLiveCommand(t, "ip", "-n", end[0], "addr", "add", end[2], "dev", end[1])
 		historyLiveCommand(t, "ip", "-n", end[0], "link", "set", end[1], "up")
 	}
@@ -300,7 +303,7 @@ func testXrayRealAgentProtocol(t *testing.T, parent context.Context, env xrayLiv
 	historyLiveJSON(t, env.base, "POST", "/api/v1/user/sub-token/regenerate", userLogin.Token, "", nil, 200, &sub)
 	milestone("provisioned")
 
-	echo := historyLiveStart(t, dir, "target", nil, "ip", "netns", "exec", targetNS, "python3", "-u", "-c", xrayLiveEcho, "192.0.2.2", "8080")
+	echo := historyLiveStart(t, dir, "target", nil, "ip", "netns", "exec", targetNS, "python3", "-u", "-c", xrayLiveEcho, xrayLiveTargetIP, "8080")
 	echoStartup, stopEcho := context.WithTimeout(ctx, 20*time.Second)
 	echo.wait(t, echoStartup, 0, "echo ready")
 	stopEcho()
@@ -442,14 +445,8 @@ func testXrayRealAgentProtocol(t *testing.T, parent context.Context, env xrayLiv
 		t.Helper()
 		port := historyLivePort(t)
 		path := filepath.Join(dir, name+".json")
-		historyLiveWrite(t, path, xrayLiveClientConfig(port, l))
-		var clientEnv []string
-		if caPath != "" {
-			// Go's verifier reads its roots from SSL_CERT_FILE: the client
-			// trusts only the test CA, as a device trusts its system roots.
-			clientEnv = []string{"SSL_CERT_FILE=" + caPath, "SSL_CERT_DIR=" + filepath.Join(dir, "no-roots")}
-		}
-		client := historyLiveStart(t, dir, name, clientEnv, filepath.Join(env.binaries, "xray"), "run", "-c", path)
+		historyLiveWrite(t, path, xrayLiveClientConfig(port, l, caPath))
+		client := historyLiveStart(t, dir, name, nil, filepath.Join(env.binaries, "xray"), "run", "-c", path)
 		// wait does not notice an exit, so a rejected config fails here.
 		startup, stop := context.WithTimeout(ctx, 20*time.Second)
 		defer stop()
@@ -715,7 +712,12 @@ func xrayLiveParseLink(raw string) (xrayLiveLink, error) {
 }
 
 // xrayLiveClientConfig renders a device-side Xray config for one share link.
-func xrayLiveClientConfig(socksPort int, l xrayLiveLink) map[string]any {
+func xrayLiveClientConfig(socksPort int, l xrayLiveLink, caPath string) map[string]any {
+	tls := map[string]any{
+		"serverName":        l.serverName,
+		"disableSystemRoot": true,
+		"certificates":      []map[string]string{{"certificateFile": caPath, "usage": "verify"}},
+	}
 	var outbound map[string]any
 	switch l.scheme {
 	case "vmess":
@@ -725,14 +727,14 @@ func xrayLiveClientConfig(socksPort int, l xrayLiveLink) map[string]any {
 			"streamSettings": map[string]any{
 				"network": l.network, "security": l.security,
 				"wsSettings":  map[string]any{"path": l.path, "host": l.host},
-				"tlsSettings": map[string]any{"serverName": l.serverName},
+				"tlsSettings": tls,
 			},
 		}
 	case "trojan":
 		outbound = map[string]any{
 			"protocol":       "trojan",
 			"settings":       map[string]any{"servers": []any{map[string]any{"address": l.address, "port": l.port, "password": l.credential}}},
-			"streamSettings": map[string]any{"network": l.network, "security": l.security, "tlsSettings": map[string]any{"serverName": l.serverName}},
+			"streamSettings": map[string]any{"network": l.network, "security": l.security, "tlsSettings": tls},
 		}
 	case "ss":
 		outbound = map[string]any{
