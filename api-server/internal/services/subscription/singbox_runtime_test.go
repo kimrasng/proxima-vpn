@@ -383,7 +383,7 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 		// Limited devices remain VLESS-only in the generic profile.
 		historyLiveJSON(t, base, "GET", "/sub/"+subToken+"/"+device+"?format=singbox", "", "", nil, 503, nil)
 		verifyHysteriaLiveSpeed(t, socks, 1)
-		verifyHysteriaLiveUDP(t, socks, 1)
+		verifyHysteriaLiveUDP(t, socks, startClient("client-udp-1mbps", 20804), 1)
 		for i, mbps := range []int{2, 0} {
 			agentMark := agent.mark()
 			updatePlan("speed_limit", int64(mbps))
@@ -400,7 +400,7 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 			if mbps > 0 {
 				historyLiveJSON(t, base, "GET", "/sub/"+subToken+"/"+device+"?format=singbox", "", "", nil, 503, nil)
 				verifyHysteriaLiveSpeed(t, socks, mbps)
-				verifyHysteriaLiveUDP(t, socks, mbps)
+				verifyHysteriaLiveUDP(t, socks, startClient("client-udp-2mbps", 20805), mbps)
 				continue
 			}
 			verifyHysteriaLiveUnbounded(t, socks)
@@ -612,17 +612,17 @@ func verifyHysteriaLiveUnbounded(t *testing.T, socksAddress string) {
 	const connections, tcpFloor, udpOffered, udpFloor = 2, 8_000_000, 10_000_000, 4_000_000
 	upload := measureHysteriaLiveTCP(t, socksAddress, true, connections, 8<<20, time.Minute)
 	download := measureHysteriaLiveTCP(t, socksAddress, false, connections, 8<<20, time.Minute)
-	_, udpUpload := measureHysteriaLiveFlows(t, socksAddress, true, false, udpOffered)
-	_, udpDownload := measureHysteriaLiveFlows(t, socksAddress, false, false, udpOffered)
+	_, udpUpload := measureHysteriaLiveFlows(t, "", socksAddress, true, udpOffered)
+	_, udpDownload := measureHysteriaLiveFlows(t, "", socksAddress, false, udpOffered)
 	if upload < tcpFloor || download < tcpFloor || udpUpload < udpFloor || udpDownload < udpFloor {
 		t.Fatalf("unlimited Hysteria2 plan is still bounded: tcp upload %.0f, download %.0f; udp upload %.0f, download %.0f bps", upload, download, udpUpload, udpDownload)
 	}
 	t.Logf("LIVE_HYSTERIA_UNBOUNDED_PASS tcp_upload=%.0f tcp_download=%.0f udp_upload=%.0f udp_download=%.0f", upload, download, udpUpload, udpDownload)
 }
 
-// verifyHysteriaLiveUDP saturates UDP alone, then UDP beside a TCP stream.
-// Shared accounting keeps their sum near the one device rate.
-func verifyHysteriaLiveUDP(t *testing.T, socksAddress string, mbps int) {
+// verifyHysteriaLiveUDP saturates UDP alone, then opens TCP and UDP on separate
+// tunnels for the same device. Both tunnels must share the one device rate.
+func verifyHysteriaLiveUDP(t *testing.T, tcpSOCKS, udpSOCKS string, mbps int) {
 	t.Helper()
 	limit := float64(mbps) * 1_000_000
 	for _, upload := range []bool{true, false} {
@@ -630,11 +630,11 @@ func verifyHysteriaLiveUDP(t *testing.T, socksAddress string, mbps int) {
 		if upload {
 			direction = "upload"
 		}
-		_, alone := measureHysteriaLiveFlows(t, socksAddress, upload, false, 3*limit)
+		_, alone := measureHysteriaLiveFlows(t, "", udpSOCKS, upload, 3*limit)
 		if alone < 0.6*limit || alone > 1.3*limit {
 			t.Fatalf("%d Mbps Hysteria2 UDP %s delivered %.0f bps from %.0f bps offered", mbps, direction, alone, 3*limit)
 		}
-		tcp, udp := measureHysteriaLiveFlows(t, socksAddress, upload, true, 3*limit)
+		tcp, udp := measureHysteriaLiveFlows(t, tcpSOCKS, udpSOCKS, upload, 3*limit)
 		if tcp <= 0 || udp <= 0 || tcp+udp < 0.6*limit || tcp+udp > 1.35*limit {
 			t.Fatalf("%d Mbps Hysteria2 TCP and UDP %s do not share one budget: tcp %.0f bps, udp %.0f bps", mbps, direction, tcp, udp)
 		}
@@ -728,7 +728,7 @@ const hysteriaLiveDatagram = 1000
 // measureHysteriaLiveFlows saturates one direction with the selected flows and
 // returns the rates delivered to their receivers after a warmup. UDP is paced
 // at offeredUDP bits per second through the client's SOCKS5 UDP association.
-func measureHysteriaLiveFlows(t *testing.T, socksAddress string, upload, withTCP bool, offeredUDP float64) (tcpBps, udpBps float64) {
+func measureHysteriaLiveFlows(t *testing.T, tcpSOCKS, udpSOCKS string, upload bool, offeredUDP float64) (tcpBps, udpBps float64) {
 	t.Helper()
 	const warmup, window = 1500 * time.Millisecond, 5 * time.Second
 	ctx, cancel := context.WithCancel(t.Context())
@@ -743,7 +743,7 @@ func measureHysteriaLiveFlows(t *testing.T, socksAddress string, upload, withTCP
 	}()
 	var tcpBytes, udpBytes atomic.Int64
 	tcpEnded := make(chan error, 1)
-	if withTCP {
+	if tcpSOCKS != "" {
 		listener, err := net.Listen("tcp", hysteriaLiveTarget+":0")
 		if err != nil {
 			t.Fatal(err)
@@ -757,7 +757,7 @@ func measureHysteriaLiveFlows(t *testing.T, socksAddress string, upload, withTCP
 				accepted <- conn
 			}
 		}()
-		client := historyLiveSOCKS(t, socksAddress, listener.Addr().String())
+		client := historyLiveSOCKS(t, tcpSOCKS, listener.Addr().String())
 		closers = append(closers, client)
 		var target net.Conn
 		select {
@@ -800,7 +800,7 @@ func measureHysteriaLiveFlows(t *testing.T, socksAddress string, upload, withTCP
 		t.Fatal(err)
 	}
 	closers = append(closers, target)
-	control, relay := hysteriaLiveSOCKSUDP(t, socksAddress)
+	control, relay := hysteriaLiveSOCKSUDP(t, udpSOCKS)
 	closers = append(closers, control, relay)
 	targetAddr := target.LocalAddr().(*net.UDPAddr)
 	header := append([]byte{0, 0, 0, 1}, targetAddr.IP.To4()...)
