@@ -168,7 +168,7 @@ jobs:
           retention-days: 7
 
   auxiliary-e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
       contents: read
@@ -207,6 +207,21 @@ jobs:
           go test -c -o "$binaries/subscription.test" ./api-server/internal/services/subscription
           go test -c -o "$binaries/process.test" ./node-agent/internal/process
 
+      - name: Verify WireGuard forwarding and peer speeds
+        shell: bash
+        run: |
+          binaries="$RUNNER_TEMP/auxiliary-e2e"
+          docker run --rm --privileged --tmpfs /tmp:exec,mode=1777 \
+            -v "$binaries:/proof:ro" -e DEBIAN_FRONTEND=noninteractive \
+            -e PROXIMA_TEST_WIREGUARD_FORWARDING=1 -e PROXIMA_TEST_WIREGUARD_SPEED=1 \
+            debian:bookworm-slim sh -ec '
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends iproute2 nftables wireguard-tools curl python3 iperf3 procps ca-certificates
+              /proof/process.test -test.v -test.timeout=2m -test.run "^TestWireGuard(ForwardsIPv4|PeerSpeedLimits)$"
+            ' | tee "$binaries/wireguard.log"
+          grep -q '^--- PASS: TestWireGuardForwardsIPv4 ' "$binaries/wireguard.log"
+          grep -q '^--- PASS: TestWireGuardPeerSpeedLimits ' "$binaries/wireguard.log"
+
       - name: Build pinned Xray and Hysteria2 runtimes
         shell: bash
         run: |
@@ -217,20 +232,6 @@ jobs:
           install -m 0755 "$RUNNER_TEMP"/hysteria2/proxima-hysteria2-*-linux-amd64 "$binaries/hysteria"
           test "$("$binaries/hysteria" device-bandwidth-capabilities)" = device-bandwidth-v1
 
-      - name: Verify WireGuard forwarding and peer speeds
-        shell: bash
-        run: |
-          binaries="$RUNNER_TEMP/auxiliary-e2e"
-          docker run --rm --privileged -v "$binaries:/proof:ro" -e DEBIAN_FRONTEND=noninteractive \
-            -e PROXIMA_TEST_WIREGUARD_FORWARDING=1 -e PROXIMA_TEST_WIREGUARD_SPEED=1 \
-            debian:bookworm-slim sh -ec '
-              apt-get update -qq
-              apt-get install -y -qq --no-install-recommends iproute2 nftables wireguard-tools curl python3 iperf3 procps ca-certificates
-              /proof/process.test -test.v -test.timeout=2m -test.run "^TestWireGuard(ForwardsIPv4|PeerSpeedLimits)$"
-            ' | tee "$binaries/wireguard.log"
-          grep -q '^--- PASS: TestWireGuardForwardsIPv4 ' "$binaries/wireguard.log"
-          grep -q '^--- PASS: TestWireGuardPeerSpeedLimits ' "$binaries/wireguard.log"
-
       - name: Verify auxiliary subscription limits through the API and agent
         shell: bash
         env:
@@ -238,7 +239,8 @@ jobs:
           TEST_DATABASE_URL: postgres://postgres:auxiliary-e2e@postgres:5432/postgres?sslmode=disable
         run: |
           binaries="$RUNNER_TEMP/auxiliary-e2e"
-          docker run --rm --privileged --network "$POSTGRES_NETWORK" -v "$binaries:/proof:ro" -e DEBIAN_FRONTEND=noninteractive \
+          docker run --rm --privileged --tmpfs /tmp:exec,mode=1777 --network "$POSTGRES_NETWORK" \
+            -v "$binaries:/proof:ro" -e DEBIAN_FRONTEND=noninteractive \
             -e HISTORY_LIVE_BINARIES=/proof -e TEST_DATABASE_URL \
             debian:bookworm-slim sh -ec '
               apt-get update -qq
