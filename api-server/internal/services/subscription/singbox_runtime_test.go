@@ -312,7 +312,7 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 	historyLiveJSON(t, base, "GET", nodePath+"/config/digest", "", nodeKey, nil, 200, &initialDigest)
 	auth := credential + ":" + credential
 	profilePath := "/sub/" + subToken + "/" + device + "?format=singbox&protocol=hysteria2"
-	startClient := func(name string, port int) string {
+	startClient := func(t *testing.T, name string, port int) string {
 		t.Helper()
 		var profile struct {
 			Outbounds []struct {
@@ -377,13 +377,13 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 		after = agent.wait(t, ctx, after, "[hysteria2] process exited")
 		agent.wait(t, ctx, after, "server up and running")
 	}
-	socks := startClient("client", 20801)
+	socks := startClient(t, "client", 20801)
 	if shaped {
 		hysteriaConfig(true, map[string]int{credential: 1})
 		// Limited devices remain VLESS-only in the generic profile.
 		historyLiveJSON(t, base, "GET", "/sub/"+subToken+"/"+device+"?format=singbox", "", "", nil, 503, nil)
 		verifyHysteriaLiveSpeed(t, socks, 1)
-		verifyHysteriaLiveUDP(t, socks, startClient("client-udp-1mbps", 20804), 1)
+		verifyHysteriaLiveUDP(t, socks, startClient, 1)
 		for i, mbps := range []int{2, 0} {
 			agentMark := agent.mark()
 			updatePlan("speed_limit", int64(mbps))
@@ -396,11 +396,11 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 			waitAuxiliaryReady(api.mark(), column)
 			// A restarted server leaves the old QUIC session silent until its
 			// idle timeout, so each applied rate uses a fresh client tunnel.
-			socks = startClient(name, 20802+i)
+			socks = startClient(t, name, 20802+i)
 			if mbps > 0 {
 				historyLiveJSON(t, base, "GET", "/sub/"+subToken+"/"+device+"?format=singbox", "", "", nil, 503, nil)
 				verifyHysteriaLiveSpeed(t, socks, mbps)
-				verifyHysteriaLiveUDP(t, socks, startClient("client-udp-2mbps", 20805), mbps)
+				verifyHysteriaLiveUDP(t, socks, startClient, mbps)
 				continue
 			}
 			verifyHysteriaLiveUnbounded(t, socks)
@@ -478,7 +478,7 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 		waitHysteriaRestart(agentMark)
 		hysteriaConfig(true, nil)
 		waitAuxiliaryReady(api.mark(), "metered_inbounds")
-		recovered := startClient("client-recovered", 20802)
+		recovered := startClient(t, "client-recovered", 20802)
 		statsMark = api.mark()
 		hysteriaLiveEcho(t, recovered, recoveryPayload)
 		for {
@@ -622,23 +622,33 @@ func verifyHysteriaLiveUnbounded(t *testing.T, socksAddress string) {
 
 // verifyHysteriaLiveUDP saturates UDP alone, then opens TCP and UDP on separate
 // tunnels for the same device. Both tunnels must share the one device rate.
-func verifyHysteriaLiveUDP(t *testing.T, tcpSOCKS, udpSOCKS string, mbps int) {
+func verifyHysteriaLiveUDP(t *testing.T, tcpSOCKS string, startUDP func(*testing.T, string, int) string, mbps int) {
 	t.Helper()
 	limit := float64(mbps) * 1_000_000
-	for _, upload := range []bool{true, false} {
+	for i, upload := range []bool{true, false} {
 		direction := "download"
 		if upload {
 			direction = "upload"
 		}
-		_, alone := measureHysteriaLiveFlows(t, "", udpSOCKS, upload, 3*limit)
-		if alone < 0.6*limit || alone > 1.3*limit {
-			t.Fatalf("%d Mbps Hysteria2 UDP %s delivered %.0f bps from %.0f bps offered", mbps, direction, alone, 3*limit)
-		}
-		tcp, udp := measureHysteriaLiveFlows(t, tcpSOCKS, udpSOCKS, upload, 3*limit)
-		if tcp <= 0 || udp <= 0 || tcp+udp < 0.6*limit || tcp+udp > 1.35*limit {
-			t.Fatalf("%d Mbps Hysteria2 TCP and UDP %s do not share one budget: tcp %.0f bps, udp %.0f bps", mbps, direction, tcp, udp)
-		}
-		t.Logf("LIVE_HYSTERIA_UDP_PASS mbps=%d direction=%s udp=%.0f shared_tcp=%.0f shared_udp=%.0f", mbps, direction, alone, tcp, udp)
+		port := 20810 + 10*mbps + 2*i
+		// Closing each client's QUIC connection clears any datagrams queued
+		// at the old destination while the sender exceeded the plan rate.
+		t.Run(fmt.Sprintf("%dMbps_%s_udp", mbps, direction), func(t *testing.T) {
+			udpSOCKS := startUDP(t, fmt.Sprintf("client-%d-udp", port), port)
+			_, delivered := measureHysteriaLiveFlows(t, "", udpSOCKS, upload, 3*limit)
+			if delivered < 0.6*limit || delivered > 1.3*limit {
+				t.Fatalf("%d Mbps Hysteria2 UDP %s delivered %.0f bps from %.0f bps offered", mbps, direction, delivered, 3*limit)
+			}
+			t.Logf("LIVE_HYSTERIA_UDP_PASS mbps=%d direction=%s udp=%.0f", mbps, direction, delivered)
+		})
+		t.Run(fmt.Sprintf("%dMbps_%s_tcp_udp", mbps, direction), func(t *testing.T) {
+			udpSOCKS := startUDP(t, fmt.Sprintf("client-%d-udp", port+1), port+1)
+			tcp, udp := measureHysteriaLiveFlows(t, tcpSOCKS, udpSOCKS, upload, 3*limit)
+			if tcp <= 0 || udp <= 0 || tcp+udp < 0.6*limit || tcp+udp > 1.35*limit {
+				t.Fatalf("%d Mbps Hysteria2 TCP and UDP %s do not share one budget: tcp %.0f bps, udp %.0f bps", mbps, direction, tcp, udp)
+			}
+			t.Logf("LIVE_HYSTERIA_MIXED_PASS mbps=%d direction=%s tcp=%.0f udp=%.0f", mbps, direction, tcp, udp)
+		})
 	}
 }
 
