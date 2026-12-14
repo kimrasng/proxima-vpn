@@ -117,9 +117,14 @@ jobs:
           cd ../node-agent && go build -tags relaye2e -o /tmp/node-agent ./cmd
 
       - name: Install real Xray-core
+        shell: bash
+        env:
+          XRAY_VERSION: v26.11.9
+          XRAY_SHA256: b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82
         run: |
-          XRAY_VERSION=$(curl -fsSL "https://api.github.com/repos/XTLS/Xray-core/releases/latest" | jq -r .tag_name)
-          curl -fsSL -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 -o /tmp/xray.zip \
+            "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip"
+          printf '%s  %s\n' "$XRAY_SHA256" /tmp/xray.zip | sha256sum -c -
           unzip -q /tmp/xray.zip -d /tmp/xray
           sudo install -m 0755 /tmp/xray/xray /usr/local/bin/xray
           xray version
