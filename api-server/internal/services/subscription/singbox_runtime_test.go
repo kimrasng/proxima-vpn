@@ -4,15 +4,21 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +26,7 @@ import (
 	"github.com/proximavpn/proxima-vpn/api-server/internal/handlers"
 	"github.com/proximavpn/proxima-vpn/api-server/internal/services"
 	"github.com/proximavpn/proxima-vpn/pkg/crypto"
+	"github.com/proximavpn/proxima-vpn/pkg/nodeprov"
 )
 
 // This opt-in Linux proof uses production API/agent executables, actual patched
@@ -36,6 +43,8 @@ func TestHysteria2RealAgentSpeedLimit(t *testing.T) {
 	testSingboxHysteriaRealAgent(t, "speed")
 }
 
+const hysteriaLiveTarget = "192.0.2.5"
+
 func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 	metered, shaped := scenario == "quota", scenario == "speed"
 	binaries := os.Getenv("HISTORY_LIVE_BINARIES")
@@ -46,6 +55,12 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 		t.Fatal("live proof requires owned Linux root namespace privileges")
 	}
 	timeout := 4 * time.Minute
+	if shaped {
+		// Three applied rates, each waiting up to one 30 s agent poll.
+		timeout = 8 * time.Minute
+	} else if metered {
+		timeout = 6 * time.Minute
+	}
 	if os.Getenv("HISTORY_LIVE_UI_HANDOFF") != "" {
 		timeout = 30 * time.Minute
 	}
@@ -65,8 +80,10 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 	t.Cleanup(func() { historyLiveCommand(t, "ip", "link", "delete", host) })
 	historyLiveCommand(t, "ip", "link", "set", peer, "netns", ns)
 	historyLiveCommand(t, "ip", "addr", "add", "169.254.219.1/30", "dev", host)
+	historyLiveCommand(t, "ip", "addr", "add", hysteriaLiveTarget+"/30", "dev", host)
 	historyLiveCommand(t, "ip", "link", "set", host, "up")
 	historyLiveCommand(t, "ip", "-n", ns, "addr", "add", "169.254.219.2/30", "dev", peer)
+	historyLiveCommand(t, "ip", "-n", ns, "addr", "add", "192.0.2.6/30", "dev", peer)
 	historyLiveCommand(t, "ip", "-n", ns, "link", "set", peer, "up")
 	historyLiveCommand(t, "ip", "-n", ns, "link", "set", "lo", "up")
 	for _, path := range []string{"bin", "etc/node-agent/certs"} {
@@ -101,7 +118,8 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 	historyLiveCommand(t, append([]string{filepath.Join(binaries, "node-agent")}, installArgs...)...)
 	t.Logf("RUNTIME_STAGE_PASS runtime=hysteria2 sha256=%s", artifact["sha256"])
 	certDir := filepath.Join(dir, "etc/node-agent/certs")
-	historyLiveCommand(t, "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", certDir+"/key.pem", "-out", certDir+"/cert.pem", "-subj", "/CN=history.test", "-days", "1")
+	const tlsDomain = "history.test"
+	historyLiveCommand(t, "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", certDir+"/key.pem", "-out", certDir+"/cert.pem", "-subj", "/CN="+tlsDomain, "-addext", "subjectAltName=DNS:"+tlsDomain, "-days", "1")
 	node, user, device, group, plan, chain, adminID := crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID()
 	credential, subToken, nodeKey := crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID()
 	execSQL := func(sql string, args ...any) {
@@ -111,7 +129,7 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 		}
 	}
 	execSQL(`INSERT INTO admins(id,email,password_hash) VALUES($1,'live@example.test','unused')`, adminID)
-	execSQL(`INSERT INTO nodes(id,name,api_key,ip,role,status,publish_direct,tls_cert_file,tls_key_file) VALUES($1,'History live',$2,'169.254.219.2','exit','online',true,'/etc/node-agent/certs/cert.pem','/etc/node-agent/certs/key.pem')`, node, nodeKey)
+	execSQL(`INSERT INTO nodes(id,name,api_key,ip,role,status,publish_direct,tls_cert_file,tls_key_file,tls_domain) VALUES($1,'History live',$2,'169.254.219.2','exit','online',true,'/etc/node-agent/certs/cert.pem','/etc/node-agent/certs/key.pem',$3)`, node, nodeKey, tlsDomain)
 	execSQL(`INSERT INTO inbounds(node_id,protocol,port,tag,settings) VALUES($1,'hysteria2',24443,'hysteria2','{}')`, node)
 	execSQL(`INSERT INTO node_groups(id,name) VALUES($1,'History live')`, group)
 	execSQL(`INSERT INTO node_group_nodes VALUES($1,$2)`, group, node)
@@ -141,6 +159,16 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 	}
 	nodePath := "/api/v1/nodes/" + node
 	controlPath := "/api/v1/admin/nodes/" + node + "/connection-logging"
+	// Plan limits change only through the production admin endpoint.
+	updatePlan := func(field string, value int64) {
+		t.Helper()
+		var updated map[string]any
+		historyLiveJSON(t, base, "PUT", "/api/v1/admin/plans/"+plan, token, "", map[string]any{field: value}, 200, &updated)
+		if got, ok := updated[field].(float64); !ok || int64(got) != value {
+			t.Fatalf("admin plan update returned %s=%v, want %d", field, updated[field], value)
+		}
+		t.Logf("ADMIN_PLAN_UPDATE %s=%d", field, value)
+	}
 	var historyConfig services.ConnectionHistoryConfig
 	historyLiveJSON(t, base, "GET", nodePath+"/connection-history/config", "", "wrong", nil, 401, nil)
 	historyLiveJSON(t, base, "GET", nodePath+"/connection-history/config", "", nodeKey, nil, 200, &historyConfig)
@@ -198,7 +226,7 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 		t.Fatal("unrelated runtime removal rotated retained Hysteria credential")
 	}
 	if shaped {
-		execSQL(`UPDATE plans SET speed_limit=1 WHERE id=$1`, plan)
+		updatePlan("speed_limit", 1)
 	}
 	historyLiveWrite(t, dir+"/etc/node-agent/config.json", map[string]any{"server_url": fmt.Sprintf("http://169.254.219.1:%d", apiPort), "node_id": node, "api_key": nodeKey})
 	mark := api.mark()
@@ -229,17 +257,39 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 		}
 	}
 	initial := waitState(mark, "off")
-	if metered || shaped {
-		for heartbeat := mark; ; {
-			heartbeat = api.wait(t, ctx, heartbeat, "POST | "+nodePath+"/heartbeat")
-			var ready bool
-			if err := pool.QueryRow(ctx, `SELECT CASE WHEN $2 THEN shaped_inbounds ELSE metered_inbounds END <> '{}'::jsonb FROM nodes WHERE id=$1`, node, shaped).Scan(&ready); err != nil {
+	var inboundID string
+	var inboundSettings []byte
+	if err := pool.QueryRow(ctx, `SELECT id::text, settings FROM inbounds WHERE node_id=$1 AND protocol='hysteria2'`, node).Scan(&inboundID, &inboundSettings); err != nil {
+		t.Fatal(err)
+	}
+	expectedHash, err := nodeprov.AuxiliaryInboundHash("hysteria2", 24443, inboundSettings, tlsDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mirrors the subscription gate: a fresh heartbeat must report the current
+	// canonical inbound applied, and limited plans need the limit applied too.
+	waitAuxiliaryReady := func(after int, column string) {
+		t.Helper()
+		for {
+			after = api.wait(t, ctx, after, "POST | "+nodePath+"/heartbeat")
+			var applied, limited string
+			var fresh bool
+			if err := pool.QueryRow(ctx, `SELECT COALESCE(applied_inbounds->>$2::text,''), COALESCE(`+column+`->>$2::text,''),
+				COALESCE(last_seen >= NOW() - INTERVAL '40 seconds', false) FROM nodes WHERE id=$1`, node, inboundID).Scan(&applied, &limited, &fresh); err != nil {
 				t.Fatal(err)
 			}
-			if ready {
-				break
+			if applied == expectedHash && limited == applied && fresh {
+				t.Logf("AUXILIARY_READY inbound=%s hash=%s %s", inboundID, applied, column)
+				return
 			}
 		}
+	}
+	if metered {
+		waitAuxiliaryReady(mark, "metered_inbounds")
+	} else if shaped {
+		waitAuxiliaryReady(mark, "shaped_inbounds")
+	} else {
+		waitAuxiliaryReady(mark, "applied_inbounds")
 	}
 	if shaped {
 		// The agent reconciles bindings on its next poll. A second request
@@ -260,32 +310,103 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 	var initialDigest, finalDigest services.ConfigDigest
 	historyLiveJSON(t, base, "GET", nodePath+"/config/digest", "", nodeKey, nil, 200, &initialDigest)
 	auth := credential + ":" + credential
-	if !shaped {
+	profilePath := "/sub/" + subToken + "/" + device + "?format=singbox&protocol=hysteria2"
+	startClient := func(name string, port int) string {
+		t.Helper()
 		var profile struct {
 			Outbounds []struct {
-				Type     string `json:"type"`
-				Password string `json:"password"`
+				Type       string `json:"type"`
+				Server     string `json:"server"`
+				ServerPort int    `json:"server_port"`
+				Password   string `json:"password"`
+				TLS        struct {
+					Enabled    bool   `json:"enabled"`
+					ServerName string `json:"server_name"`
+					Insecure   bool   `json:"insecure"`
+				} `json:"tls"`
 			} `json:"outbounds"`
 		}
-		historyLiveJSON(t, base, "GET", "/sub/"+subToken+"/"+device+"?format=singbox", "", "", nil, 200, &profile)
-		found := false
+		historyLiveJSON(t, base, "GET", profilePath, "", "", nil, 200, &profile)
 		for _, out := range profile.Outbounds {
-			if out.Type == "hysteria2" && out.Password == auth {
-				found = true
+			if out.Type != "hysteria2" {
+				continue
 			}
+			if out.Server != "169.254.219.2" || out.ServerPort != 24443 || out.Password != auth ||
+				!out.TLS.Enabled || out.TLS.Insecure || out.TLS.ServerName != tlsDomain {
+				t.Fatal("dedicated Hysteria2 profile has unexpected connection settings")
+			}
+			path := filepath.Join(dir, name+".json")
+			historyLiveWrite(t, path, map[string]any{
+				"server": net.JoinHostPort(out.Server, fmt.Sprint(out.ServerPort)),
+				"auth":   out.Password,
+				"tls":    map[string]any{"sni": out.TLS.ServerName, "ca": certDir + "/cert.pem"},
+				"socks5": map[string]any{"listen": fmt.Sprintf("0.0.0.0:%d", port)},
+			})
+			hyClient := historyLiveStart(t, dir, name, nil, "ip", "netns", "exec", ns, filepath.Join(binaries, "hysteria"), "client", "--config", path)
+			hyClient.wait(t, ctx, 0, "SOCKS5 server listening")
+			return fmt.Sprintf("169.254.219.2:%d", port)
 		}
-		if !found {
-			t.Fatal("public profile omitted or mismatched userpass")
-		}
+		t.Fatal("dedicated profile omitted the Hysteria2 outbound")
+		return ""
 	}
-	historyLiveWrite(t, dir+"/client.json", map[string]any{"server": "127.0.0.1:24443", "auth": auth, "tls": map[string]any{"insecure": true}, "socks5": map[string]any{"listen": "0.0.0.0:20801"}})
-	hyClient := historyLiveStart(t, dir, "client", nil, "ip", "netns", "exec", ns, filepath.Join(binaries, "hysteria"), "client", "--config", dir+"/client.json")
-	hyClient.wait(t, ctx, 0, "SOCKS5 server listening")
+	// The agent writes the runtime config under the bind-mounted /etc.
+	hysteriaConfig := func(admitted bool, rates map[string]int) {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(dir, "etc/node-agent/hysteria2-config.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg struct {
+			Auth struct {
+				Type     string            `json:"type"`
+				UserPass map[string]string `json:"userpass"`
+			} `json:"auth"`
+			Rates map[string]int `json:"proximaDeviceRates"`
+		}
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Auth.Type != "userpass" || (cfg.Auth.UserPass[credential] == credential) != admitted || !maps.Equal(cfg.Rates, rates) {
+			t.Fatalf("applied Hysteria2 config admitted=%t rates=%v, want admitted=%t rates=%v", cfg.Auth.UserPass[credential] == credential, cfg.Rates, admitted, rates)
+		}
+		t.Logf("HYSTERIA_CONFIG admitted=%t rates=%v", admitted, rates)
+	}
+	waitHysteriaRestart := func(after int) {
+		t.Helper()
+		after = agent.wait(t, ctx, after, "[hysteria2] process exited")
+		agent.wait(t, ctx, after, "server up and running")
+	}
+	socks := startClient("client", 20801)
 	if shaped {
-		verifyHysteriaLiveSpeed(t, "169.254.219.2:20801")
+		hysteriaConfig(true, map[string]int{credential: 1})
+		// Limited devices remain VLESS-only in the generic profile.
+		historyLiveJSON(t, base, "GET", "/sub/"+subToken+"/"+device+"?format=singbox", "", "", nil, 503, nil)
+		verifyHysteriaLiveSpeed(t, socks, 1)
+		verifyHysteriaLiveUDP(t, socks, 1)
+		for i, mbps := range []int{2, 0} {
+			agentMark := agent.mark()
+			updatePlan("speed_limit", int64(mbps))
+			waitHysteriaRestart(agentMark)
+			rates, column, name := map[string]int{}, "applied_inbounds", "client-unlimited"
+			if mbps > 0 {
+				rates[credential], column, name = mbps, "shaped_inbounds", fmt.Sprintf("client-%dmbps", mbps)
+			}
+			hysteriaConfig(true, rates)
+			waitAuxiliaryReady(api.mark(), column)
+			// A restarted server leaves the old QUIC session silent until its
+			// idle timeout, so each applied rate uses a fresh client tunnel.
+			socks = startClient(name, 20802+i)
+			if mbps > 0 {
+				historyLiveJSON(t, base, "GET", "/sub/"+subToken+"/"+device+"?format=singbox", "", "", nil, 503, nil)
+				verifyHysteriaLiveSpeed(t, socks, mbps)
+				verifyHysteriaLiveUDP(t, socks, mbps)
+				continue
+			}
+			verifyHysteriaLiveUnbounded(t, socks)
+		}
 		return
 	}
-	echo, err := net.Listen("tcp", "169.254.219.1:0")
+	echo, err := net.Listen("tcp", hysteriaLiveTarget+":0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +420,7 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 			_, _ = io.Copy(conn, conn)
 		}
 	}()
-	conn := historyLiveSOCKS(t, "169.254.219.2:20801", echo.Addr().String())
+	conn := historyLiveSOCKS(t, socks, echo.Addr().String())
 	defer func() { _ = conn.Close() }()
 	payload := func(label string) {
 		t.Helper()
@@ -334,8 +455,9 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 				break
 			}
 		}
-		historyLiveJSON(t, base, "GET", "/sub/"+subToken+"/"+device+"?format=singbox", "", "", nil, 403, nil)
+		historyLiveJSON(t, base, "GET", profilePath, "", "", nil, 403, nil)
 		agent.wait(t, ctx, agentMark, "[hysteria2] process exited")
+		hysteriaConfig(false, nil)
 		if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
@@ -346,6 +468,32 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 			}
 		}
 		t.Logf("LIVE_HYSTERIA_QUOTA_PASS usage=%d", quota)
+
+		// Raising the limit must readmit the same credential on the live node.
+		const recoveryPayload = "hysteria-quota-recovery-proof"
+		recoveredLimit, recoveredUsage := int64(quota+4096), quota+2*len(recoveryPayload)
+		agentMark = agent.mark()
+		updatePlan("traffic_limit", recoveredLimit)
+		waitHysteriaRestart(agentMark)
+		hysteriaConfig(true, nil)
+		waitAuxiliaryReady(api.mark(), "metered_inbounds")
+		recovered := startClient("client-recovered", 20802)
+		statsMark = api.mark()
+		hysteriaLiveEcho(t, recovered, recoveryPayload)
+		for {
+			statsMark = api.wait(t, ctx, statsMark, "POST | "+nodePath+"/stats")
+			var used int
+			if err := pool.QueryRow(ctx, `SELECT traffic_used FROM users WHERE id=$1`, user).Scan(&used); err != nil {
+				t.Fatal(err)
+			}
+			if used != quota {
+				if used != recoveredUsage {
+					t.Fatalf("the recovered payload was not charged to the account once in each direction: got %d want %d", used, recoveredUsage)
+				}
+				break
+			}
+		}
+		t.Logf("LIVE_HYSTERIA_QUOTA_RECOVERY_PASS limit=%d usage=%d", recoveredLimit, recoveredUsage)
 		return
 	}
 	payload("before-enable")
@@ -441,92 +589,404 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 	}
 }
 
-func verifyHysteriaLiveSpeed(t *testing.T, socksAddress string) {
+// verifyHysteriaLiveSpeed transfers complete payloads over two TCP streams
+// that must stay within one device budget together.
+func verifyHysteriaLiveSpeed(t *testing.T, socksAddress string, mbps int) {
 	t.Helper()
 	const connections = 2
-	payload := make([]byte, 512<<10)
-	measure := func(upload bool) float64 {
-		t.Helper()
-		listener, err := net.Listen("tcp", "169.254.219.1:0")
+	limit := float64(mbps) * 1_000_000
+	size := mbps * (512 << 10)
+	upload := measureHysteriaLiveTCP(t, socksAddress, true, connections, size, 25*time.Second)
+	download := measureHysteriaLiveTCP(t, socksAddress, false, connections, size, 25*time.Second)
+	if upload < 0.65*limit || upload > 1.25*limit || download < 0.65*limit || download > 1.25*limit {
+		t.Fatalf("%d Mbps across two Hysteria2 connections: upload %.0f bps, download %.0f bps", mbps, upload, download)
+	}
+	t.Logf("LIVE_HYSTERIA_SPEED_PASS mbps=%d upload=%.0f download=%.0f connections=%d", mbps, upload, download, connections)
+}
+
+// verifyHysteriaLiveUnbounded requires TCP and UDP to clearly exceed the
+// 2 Mbps budget that the unlimited plan replaced.
+func verifyHysteriaLiveUnbounded(t *testing.T, socksAddress string) {
+	t.Helper()
+	const connections, tcpFloor, udpOffered, udpFloor = 2, 8_000_000, 10_000_000, 4_000_000
+	upload := measureHysteriaLiveTCP(t, socksAddress, true, connections, 8<<20, time.Minute)
+	download := measureHysteriaLiveTCP(t, socksAddress, false, connections, 8<<20, time.Minute)
+	_, udpUpload := measureHysteriaLiveFlows(t, socksAddress, true, false, udpOffered)
+	_, udpDownload := measureHysteriaLiveFlows(t, socksAddress, false, false, udpOffered)
+	if upload < tcpFloor || download < tcpFloor || udpUpload < udpFloor || udpDownload < udpFloor {
+		t.Fatalf("unlimited Hysteria2 plan is still bounded: tcp upload %.0f, download %.0f; udp upload %.0f, download %.0f bps", upload, download, udpUpload, udpDownload)
+	}
+	t.Logf("LIVE_HYSTERIA_UNBOUNDED_PASS tcp_upload=%.0f tcp_download=%.0f udp_upload=%.0f udp_download=%.0f", upload, download, udpUpload, udpDownload)
+}
+
+// verifyHysteriaLiveUDP saturates UDP alone, then UDP beside a TCP stream.
+// Shared accounting keeps their sum near the one device rate.
+func verifyHysteriaLiveUDP(t *testing.T, socksAddress string, mbps int) {
+	t.Helper()
+	limit := float64(mbps) * 1_000_000
+	for _, upload := range []bool{true, false} {
+		direction := "download"
+		if upload {
+			direction = "upload"
+		}
+		_, alone := measureHysteriaLiveFlows(t, socksAddress, upload, false, 3*limit)
+		if alone < 0.6*limit || alone > 1.3*limit {
+			t.Fatalf("%d Mbps Hysteria2 UDP %s delivered %.0f bps from %.0f bps offered", mbps, direction, alone, 3*limit)
+		}
+		tcp, udp := measureHysteriaLiveFlows(t, socksAddress, upload, true, 0.6*limit)
+		if tcp <= 0 || udp <= 0 || tcp+udp < 0.6*limit || tcp+udp > 1.35*limit {
+			t.Fatalf("%d Mbps Hysteria2 TCP and UDP %s do not share one budget: tcp %.0f bps, udp %.0f bps", mbps, direction, tcp, udp)
+		}
+		t.Logf("LIVE_HYSTERIA_UDP_PASS mbps=%d direction=%s udp=%.0f shared_tcp=%.0f shared_udp=%.0f", mbps, direction, alone, tcp, udp)
+	}
+}
+
+func measureHysteriaLiveTCP(t *testing.T, socksAddress string, upload bool, connections, size int, deadline time.Duration) float64 {
+	t.Helper()
+	payload := make([]byte, size)
+	listener, err := net.Listen("tcp", hysteriaLiveTarget+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close() }()
+	serverDone := make(chan error, connections)
+	for range connections {
+		go func() {
+			target, err := listener.Accept()
+			if err != nil {
+				serverDone <- err
+				return
+			}
+			defer func() { _ = target.Close() }()
+			if err := target.SetDeadline(time.Now().Add(deadline)); err != nil {
+				serverDone <- err
+				return
+			}
+			if upload {
+				if _, err := io.CopyN(io.Discard, target, int64(len(payload))); err != nil {
+					serverDone <- err
+					return
+				}
+				_, err = target.Write([]byte{1})
+			} else {
+				if _, err := io.ReadFull(target, make([]byte, 1)); err != nil {
+					serverDone <- err
+					return
+				}
+				_, err = io.Copy(target, bytes.NewReader(payload))
+			}
+			serverDone <- err
+		}()
+	}
+	clients := make([]net.Conn, connections)
+	for i := range clients {
+		client := historyLiveSOCKS(t, socksAddress, listener.Addr().String())
+		defer func() { _ = client.Close() }()
+		if err := client.SetDeadline(time.Now().Add(deadline)); err != nil {
+			t.Fatal(err)
+		}
+		clients[i] = client
+	}
+	clientDone := make(chan error, connections)
+	started := time.Now()
+	for _, client := range clients {
+		go func() {
+			if upload {
+				if _, err := io.Copy(client, bytes.NewReader(payload)); err != nil {
+					clientDone <- err
+					return
+				}
+				_, err := io.ReadFull(client, make([]byte, 1))
+				clientDone <- err
+				return
+			}
+			if _, err := client.Write([]byte{1}); err != nil {
+				clientDone <- err
+				return
+			}
+			_, err := io.CopyN(io.Discard, client, int64(len(payload)))
+			clientDone <- err
+		}()
+	}
+	for range connections {
+		if err := <-clientDone; err != nil {
+			t.Fatal(err)
+		}
+	}
+	bitsPerSecond := float64(len(payload)*connections*8) / time.Since(started).Seconds()
+	for range connections {
+		if err := <-serverDone; err != nil {
+			t.Fatal(err)
+		}
+	}
+	return bitsPerSecond
+}
+
+const hysteriaLiveDatagram = 1000
+
+// measureHysteriaLiveFlows saturates one direction with the selected flows and
+// returns the rates delivered to their receivers after a warmup. UDP is paced
+// at offeredUDP bits per second through the client's SOCKS5 UDP association.
+func measureHysteriaLiveFlows(t *testing.T, socksAddress string, upload, withTCP bool, offeredUDP float64) (tcpBps, udpBps float64) {
+	t.Helper()
+	const warmup, window = 1500 * time.Millisecond, 5 * time.Second
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	var closers []io.Closer
+	defer func() {
+		cancel()
+		for _, closer := range closers {
+			_ = closer.Close()
+		}
+		wg.Wait()
+	}()
+	var tcpBytes, udpBytes atomic.Int64
+	tcpEnded := make(chan error, 1)
+	if withTCP {
+		listener, err := net.Listen("tcp", hysteriaLiveTarget+":0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer func() { _ = listener.Close() }()
-		serverDone := make(chan error, connections)
-		for range connections {
-			go func() {
-				target, err := listener.Accept()
+		closers = append(closers, listener)
+		accepted := make(chan net.Conn, 1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if conn, err := listener.Accept(); err == nil {
+				accepted <- conn
+			}
+		}()
+		client := historyLiveSOCKS(t, socksAddress, listener.Addr().String())
+		closers = append(closers, client)
+		var target net.Conn
+		select {
+		case target = <-accepted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("TCP target was not reached through Hysteria2")
+		}
+		closers = append(closers, target)
+		sender, receiver := target, client
+		if upload {
+			sender, receiver = client, target
+		}
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			chunk := make([]byte, 32<<10)
+			for ctx.Err() == nil {
+				if _, err := sender.Write(chunk); err != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 64<<10)
+			for {
+				n, err := receiver.Read(buf)
+				tcpBytes.Add(int64(n))
 				if err != nil {
-					serverDone <- err
-					return
-				}
-				defer func() { _ = target.Close() }()
-				if err := target.SetDeadline(time.Now().Add(25 * time.Second)); err != nil {
-					serverDone <- err
-					return
-				}
-				if upload {
-					if _, err := io.CopyN(io.Discard, target, int64(len(payload))); err != nil {
-						serverDone <- err
-						return
+					if ctx.Err() == nil {
+						tcpEnded <- err
 					}
-					_, err = target.Write([]byte{1})
-				} else {
-					if _, err := io.ReadFull(target, make([]byte, 1)); err != nil {
-						serverDone <- err
-						return
-					}
-					_, err = io.Copy(target, bytes.NewReader(payload))
-				}
-				serverDone <- err
-			}()
-		}
-		clients := make([]net.Conn, connections)
-		for i := range clients {
-			client := historyLiveSOCKS(t, socksAddress, listener.Addr().String())
-			defer func() { _ = client.Close() }()
-			if err := client.SetDeadline(time.Now().Add(25 * time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			clients[i] = client
-		}
-		clientDone := make(chan error, connections)
-		started := time.Now()
-		for _, client := range clients {
-			go func() {
-				if upload {
-					if _, err := io.Copy(client, bytes.NewReader(payload)); err != nil {
-						clientDone <- err
-						return
-					}
-					_, err := io.ReadFull(client, make([]byte, 1))
-					clientDone <- err
 					return
 				}
-				if _, err := client.Write([]byte{1}); err != nil {
-					clientDone <- err
-					return
-				}
-				_, err := io.CopyN(io.Discard, client, int64(len(payload)))
-				clientDone <- err
-			}()
-		}
-		for range connections {
-			if err := <-clientDone; err != nil {
-				t.Fatal(err)
 			}
-		}
-		bitsPerSecond := float64(len(payload)*connections*8) / time.Since(started).Seconds()
-		for range connections {
-			if err := <-serverDone; err != nil {
-				t.Fatal(err)
-			}
-		}
-		return bitsPerSecond
+		}()
 	}
-	upload, download := measure(true), measure(false)
-	if upload < 650_000 || upload > 1_250_000 || download < 650_000 || download > 1_250_000 {
-		t.Fatalf("1 Mbps across two Hysteria2 connections: upload %.0f bps, download %.0f bps", upload, download)
+	target, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(hysteriaLiveTarget)})
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("LIVE_HYSTERIA_SPEED_PASS upload=%.0f download=%.0f connections=%d", upload, download, connections)
+	closers = append(closers, target)
+	control, relay := hysteriaLiveSOCKSUDP(t, socksAddress)
+	closers = append(closers, control, relay)
+	targetAddr := target.LocalAddr().(*net.UDPAddr)
+	header := append([]byte{0, 0, 0, 1}, targetAddr.IP.To4()...)
+	header = binary.BigEndian.AppendUint16(header, uint16(targetAddr.Port))
+	datagram := make([]byte, len(header)+hysteriaLiveDatagram)
+	copy(datagram, header)
+	probe := append(append([]byte{}, header...), "go"...)
+	var peer atomic.Pointer[net.UDPAddr]
+	stopped := func(err error) bool { return ctx.Err() != nil || errors.Is(err, net.ErrClosed) }
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 64<<10)
+		for {
+			n, from, err := target.ReadFromUDP(buf)
+			if err != nil {
+				if stopped(err) {
+					return
+				}
+				continue
+			}
+			peer.Store(from)
+			if upload {
+				udpBytes.Add(int64(n))
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 64<<10)
+		for {
+			n, err := relay.Read(buf)
+			if err != nil {
+				if stopped(err) {
+					return
+				}
+				continue
+			}
+			if !upload && n > len(header) {
+				udpBytes.Add(int64(n - len(header)))
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		send := func() { _, _ = relay.Write(datagram) }
+		if !upload {
+			send = func() {
+				if to := peer.Load(); to != nil {
+					_, _ = target.WriteToUDP(datagram[len(header):], to)
+				}
+			}
+		}
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		// Credit follows elapsed time so coalesced ticks keep the offered rate.
+		credit, ceiling, last := 0.0, max(offeredUDP/8*0.05, 2*hysteriaLiveDatagram), time.Now()
+		for tick := 0; ; tick++ {
+			var now time.Time
+			select {
+			case <-ctx.Done():
+				return
+			case now = <-ticker.C:
+			}
+			if !upload && tick%40 == 0 {
+				// Opens the server association and tells the target
+				// where the runtime's outbound socket is.
+				_, _ = relay.Write(probe)
+			}
+			credit = min(credit+offeredUDP/8*now.Sub(last).Seconds(), ceiling)
+			last = now
+			for ; credit >= hysteriaLiveDatagram; credit -= hysteriaLiveDatagram {
+				send()
+			}
+		}
+	}()
+	time.Sleep(warmup)
+	tcpStart, udpStart, started := tcpBytes.Load(), udpBytes.Load(), time.Now()
+	time.Sleep(window)
+	elapsed := time.Since(started).Seconds()
+	tcpBps = float64(tcpBytes.Load()-tcpStart) * 8 / elapsed
+	udpBps = float64(udpBytes.Load()-udpStart) * 8 / elapsed
+	select {
+	case err := <-tcpEnded:
+		t.Fatalf("TCP flow ended during measurement: %v", err)
+	default:
+	}
+	return tcpBps, udpBps
+}
+
+// hysteriaLiveSOCKSUDP opens a SOCKS5 UDP association, which lasts while the
+// returned control connection stays open.
+func hysteriaLiveSOCKSUDP(t *testing.T, proxy string) (net.Conn, *net.UDPConn) {
+	t.Helper()
+	control, err := net.DialTimeout("tcp", proxy, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = control.Close() })
+	if err := control.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	greeting := make([]byte, 2)
+	if _, err := io.ReadFull(control, greeting); err != nil || !bytes.Equal(greeting, []byte{5, 0}) {
+		t.Fatalf("SOCKS greeting: %v %v", greeting, err)
+	}
+	if _, err := control.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 4)
+	if _, err := io.ReadFull(control, reply); err != nil || reply[1] != 0 {
+		t.Fatalf("SOCKS UDP associate: %v %v", reply, err)
+	}
+	var bound net.IP
+	switch reply[3] {
+	case 1:
+		bound = make(net.IP, net.IPv4len)
+	case 4:
+		bound = make(net.IP, net.IPv6len)
+	default:
+		t.Fatalf("SOCKS UDP associate address type %d", reply[3])
+	}
+	port := make([]byte, 2)
+	if _, err := io.ReadFull(control, bound); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(control, port); err != nil {
+		t.Fatal(err)
+	}
+	if bound.IsUnspecified() {
+		host, _, err := net.SplitHostPort(proxy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound = net.ParseIP(host)
+	}
+	relay, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: bound, Port: int(binary.BigEndian.Uint16(port))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = relay.Close() })
+	if err := control.SetDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	return control, relay
+}
+
+// hysteriaLiveEcho round-trips one payload through a new tunnel stream and
+// closes it so the runtime can report the flow's traffic.
+func hysteriaLiveEcho(t *testing.T, socksAddress, label string) {
+	t.Helper()
+	echo, err := net.Listen("tcp", hysteriaLiveTarget+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = echo.Close() }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := echo.Accept()
+		if err == nil {
+			defer func() { _ = conn.Close() }()
+			_, _ = io.Copy(conn, conn)
+		}
+	}()
+	conn := historyLiveSOCKS(t, socksAddress, echo.Addr().String())
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(label)
+	if _, err := conn.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(data))
+	if _, err := io.ReadFull(conn, got); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("payload %s: %v", label, err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the tunnel did not close the echo target")
+	}
 }

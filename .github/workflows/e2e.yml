@@ -169,7 +169,7 @@ jobs:
 
   auxiliary-e2e:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: read
 
@@ -244,11 +244,11 @@ jobs:
             -e HISTORY_LIVE_BINARIES=/proof -e TEST_DATABASE_URL \
             debian:bookworm-slim sh -ec '
               apt-get update -qq
-              apt-get install -y -qq --no-install-recommends iproute2 nftables wireguard-tools curl python3 procps util-linux openssl redis-server ca-certificates
-              /proof/subscription.test -test.v -test.timeout=10m \
-                -test.run "^(TestWireGuardRealAgentTrafficQuota|TestSingboxHysteriaRealAgentLifecycle|TestHysteria2RealAgentTrafficQuota|TestHysteria2RealAgentSpeedLimit)$"
+              apt-get install -y -qq --no-install-recommends iproute2 nftables wireguard-tools curl python3 procps util-linux openssl redis-server ca-certificates iperf3
+              /proof/subscription.test -test.v -test.timeout=16m \
+                -test.run "^(TestWireGuardRealAgent(TrafficQuota|SpeedLimit)|TestSingboxHysteriaRealAgentLifecycle|TestHysteria2RealAgent(TrafficQuota|SpeedLimit))$"
             ' | tee "$binaries/subscription.log"
-          for proof in TestWireGuardRealAgentTrafficQuota TestSingboxHysteriaRealAgentLifecycle \
+          for proof in TestWireGuardRealAgentTrafficQuota TestWireGuardRealAgentSpeedLimit TestSingboxHysteriaRealAgentLifecycle \
             TestHysteria2RealAgentTrafficQuota TestHysteria2RealAgentSpeedLimit; do
             grep -q "^--- PASS: $proof " "$binaries/subscription.log"
           done
