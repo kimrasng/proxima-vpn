@@ -252,6 +252,12 @@ jobs:
             TestHysteria2RealAgentTrafficQuota TestHysteria2RealAgentSpeedLimit; do
             grep -q "^--- PASS: $proof " "$binaries/subscription.log"
           done
+          for mbps in 1 2; do
+            for direction in upload download; do
+              grep -Eq "^[[:space:]]*--- PASS: TestHysteria2RealAgentSpeedLimit/${mbps}Mbps_${direction}_udp " "$binaries/subscription.log"
+              grep -Eq "^[[:space:]]*--- PASS: TestHysteria2RealAgentSpeedLimit/${mbps}Mbps_${direction}_tcp_udp " "$binaries/subscription.log"
+            done
+          done
           for protocol in vmess_ws trojan_tls shadowsocks; do
             for proof in tcp udp rejects_unknown_credential; do
               grep -Eq "^[[:space:]]*--- PASS: TestXrayRealAgentProtocols/$protocol/$proof " "$binaries/subscription.log"
