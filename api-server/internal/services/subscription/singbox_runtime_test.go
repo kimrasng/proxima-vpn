@@ -242,9 +242,19 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 		}
 	}
 	if shaped {
-		historyLiveJSON(t, base, "GET", nodePath+"/connection-history/config", "", nodeKey, nil, 200, &historyConfig)
-		if len(historyConfig.Bindings) != 1 || historyConfig.Bindings[0].Label != credential {
-			t.Fatal("the shaped Hysteria2 device is missing its history binding")
+		// The agent reconciles bindings on its next poll. A second request
+		// to the config endpoint can race that update and receive a 409.
+		history := services.NewConnectionHistoryService(pool)
+		for after := api.mark(); ; {
+			after = api.wait(t, ctx, after, "GET | "+nodePath+"/connection-history/config")
+			cfg, err := history.Config(ctx, node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Bindings) == 1 && cfg.Bindings[0].Label == credential {
+				break
+			}
+			t.Logf("waiting for the shaped Hysteria2 binding at revision %v (%d bindings)", cfg.Revision, len(cfg.Bindings))
 		}
 	}
 	var initialDigest, finalDigest services.ConfigDigest
