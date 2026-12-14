@@ -1,14 +1,8 @@
 name: E2E (node-agent <-> server)
 
-# Runs scripts/e2e_full_test.sh: a real api-server + real node-agent + real
-# xray-core + real wg-quick, with real clients (also real xray-core/wg-quick)
-# tunneling through each of the 5 supported protocols to a local HTTP target.
-# This is a data-plane test, not just "does the config parse" - see the
-# script's own header comment for exactly what it does and does not cover
-# (ACME/Let's Encrypt cannot be tested here - it needs a real public domain).
-#
-# Runs on GitHub's hosted ubuntu-latest runner because it's a real VM (not a
-# restricted container), so wg-quick/tc/NET_ADMIN work without extra setup.
+# Real clients and exit nodes on GitHub's Linux VMs. The VLESS jobs use the
+# existing full, direct and relay scenarios. The auxiliary job enables the
+# WireGuard and Hysteria2 Linux proofs with disposable namespaces and databases.
 
 on:
   workflow_dispatch: {}
@@ -18,6 +12,8 @@ on:
       - 'api-server/**'
       - 'node-agent/**'
       - 'pkg/**'
+      - 'runtime-extensions/hysteria2/**'
+      - 'runtime-extensions/xray/**'
       - 'scripts/e2e_full_test.sh'
       - 'tests/relay-e2e/**'
       - 'tests/direct-e2e/**'
@@ -28,6 +24,8 @@ on:
       - 'api-server/**'
       - 'node-agent/**'
       - 'pkg/**'
+      - 'runtime-extensions/hysteria2/**'
+      - 'runtime-extensions/xray/**'
       - 'scripts/e2e_full_test.sh'
       - 'tests/relay-e2e/**'
       - 'tests/direct-e2e/**'
@@ -166,5 +164,100 @@ jobs:
           path: |
             /tmp/api-server.log
             /tmp/e2e-logs/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+  auxiliary-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: auxiliary-e2e
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.25'
+          cache-dependency-path: |
+            api-server/go.sum
+            node-agent/go.sum
+            pkg/go.sum
+
+      - name: Build API, agent and Linux test executables
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          binaries="$RUNNER_TEMP/auxiliary-e2e"
+          mkdir -p "$binaries"
+          go build -o "$binaries/api-server" ./api-server/cmd
+          go build -o "$binaries/node-agent" ./node-agent/cmd
+          go test -c -o "$binaries/subscription.test" ./api-server/internal/services/subscription
+          go test -c -o "$binaries/process.test" ./node-agent/internal/process
+
+      - name: Verify WireGuard forwarding and peer speeds
+        shell: bash
+        run: |
+          binaries="$RUNNER_TEMP/auxiliary-e2e"
+          docker run --rm --privileged --tmpfs /tmp:exec,mode=1777 \
+            -v "$binaries:/proof:ro" -e DEBIAN_FRONTEND=noninteractive \
+            -e PROXIMA_TEST_WIREGUARD_FORWARDING=1 -e PROXIMA_TEST_WIREGUARD_SPEED=1 \
+            debian:bookworm-slim sh -ec '
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends iproute2 nftables wireguard-tools curl python3 iperf3 procps ca-certificates
+              /proof/process.test -test.v -test.timeout=2m -test.run "^TestWireGuard(ForwardsIPv4|PeerSpeedLimits)$"
+            ' | tee "$binaries/wireguard.log"
+          grep -q '^--- PASS: TestWireGuardForwardsIPv4 ' "$binaries/wireguard.log"
+          grep -q '^--- PASS: TestWireGuardPeerSpeedLimits ' "$binaries/wireguard.log"
+
+      - name: Build pinned Xray and Hysteria2 runtimes
+        shell: bash
+        run: |
+          binaries="$RUNNER_TEMP/auxiliary-e2e"
+          bash runtime-extensions/xray/build.sh "$RUNNER_TEMP/xray" linux amd64
+          HYSTERIA_ARCHES=amd64 bash runtime-extensions/hysteria2/build.sh "$RUNNER_TEMP/hysteria2"
+          install -m 0755 "$RUNNER_TEMP"/xray/proxima-xray-*-linux-amd64 "$binaries/xray"
+          install -m 0755 "$RUNNER_TEMP"/hysteria2/proxima-hysteria2-*-linux-amd64 "$binaries/hysteria"
+          test "$("$binaries/hysteria" device-bandwidth-capabilities)" = device-bandwidth-v1
+
+      - name: Verify auxiliary subscription limits through the API and agent
+        shell: bash
+        env:
+          POSTGRES_NETWORK: ${{ job.services.postgres.network }}
+          TEST_DATABASE_URL: postgres://postgres:auxiliary-e2e@postgres:5432/postgres?sslmode=disable
+        run: |
+          binaries="$RUNNER_TEMP/auxiliary-e2e"
+          docker run --rm --privileged --tmpfs /tmp:exec,mode=1777 --network "$POSTGRES_NETWORK" \
+            -v "$binaries:/proof:ro" -e DEBIAN_FRONTEND=noninteractive \
+            -e HISTORY_LIVE_BINARIES=/proof -e TEST_DATABASE_URL \
+            debian:bookworm-slim sh -ec '
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends iproute2 nftables wireguard-tools curl python3 procps util-linux openssl redis-server ca-certificates
+              /proof/subscription.test -test.v -test.timeout=10m \
+                -test.run "^(TestWireGuardRealAgentTrafficQuota|TestSingboxHysteriaRealAgentLifecycle|TestHysteria2RealAgentTrafficQuota|TestHysteria2RealAgentSpeedLimit)$"
+            ' | tee "$binaries/subscription.log"
+          for proof in TestWireGuardRealAgentTrafficQuota TestSingboxHysteriaRealAgentLifecycle \
+            TestHysteria2RealAgentTrafficQuota TestHysteria2RealAgentSpeedLimit; do
+            grep -q "^--- PASS: $proof " "$binaries/subscription.log"
+          done
+
+      - name: Upload auxiliary E2E results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: auxiliary-e2e-results
+          path: ${{ runner.temp }}/auxiliary-e2e/*.log
           if-no-files-found: ignore
           retention-days: 7

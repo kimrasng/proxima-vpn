@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,11 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/proximavpn/proxima-vpn/api-server/internal/database"
+	"github.com/proximavpn/proxima-vpn/pkg/crypto"
 )
 
 type historyLiveProcess struct {
@@ -25,6 +31,46 @@ type historyLiveProcess struct {
 	mu      sync.Mutex
 	lines   []string
 	changed chan struct{}
+}
+
+func historyLiveDatabase(t *testing.T, ctx context.Context, prefix string) (*pgxpool.Pool, string) {
+	t.Helper()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	databaseURL, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = admin.Close(context.Background()) })
+	name := prefix + strings.ReplaceAll(crypto.NewUUID(), "-", "")
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{name}.Sanitize()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := admin.Exec(context.Background(), "DROP DATABASE "+pgx.Identifier{name}.Sanitize()); err != nil {
+			t.Error(err)
+			return
+		}
+		t.Logf("CLEANUP database=%s dropped", name)
+	})
+	cfg.ConnConfig.Database = name
+	databaseURL.Path = "/" + name
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	if err := database.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	return pool, databaseURL.String()
 }
 
 func historyLiveCommand(t *testing.T, args ...string) {
@@ -75,6 +121,9 @@ func historyLiveStart(t *testing.T, dir, name string, env []string, args ...stri
 		case <-time.After(10 * time.Second):
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			<-p.done
+		}
+		if t.Failed() && len(p.lines) > 0 {
+			t.Logf("%s recent output:\n%s", name, strings.Join(p.lines[max(0, len(p.lines)-20):], "\n"))
 		}
 		t.Logf("CLEANUP %s pid=%d stopped", name, cmd.Process.Pid)
 	})
