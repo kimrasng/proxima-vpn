@@ -119,7 +119,8 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 	t.Logf("RUNTIME_STAGE_PASS runtime=hysteria2 sha256=%s", artifact["sha256"])
 	certDir := filepath.Join(dir, "etc/node-agent/certs")
 	const tlsDomain = "history.test"
-	historyLiveCommand(t, "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", certDir+"/key.pem", "-out", certDir+"/cert.pem", "-subj", "/CN="+tlsDomain, "-addext", "subjectAltName=DNS:"+tlsDomain, "-days", "1")
+	certFile, keyFile := tlsDomain+".crt", tlsDomain+".key"
+	historyLiveCommand(t, "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", filepath.Join(certDir, keyFile), "-out", filepath.Join(certDir, certFile), "-subj", "/CN="+tlsDomain, "-addext", "subjectAltName=DNS:"+tlsDomain, "-days", "90")
 	node, user, device, group, plan, chain, adminID := crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID()
 	credential, subToken, nodeKey := crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID()
 	execSQL := func(sql string, args ...any) {
@@ -129,7 +130,7 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 		}
 	}
 	execSQL(`INSERT INTO admins(id,email,password_hash) VALUES($1,'live@example.test','unused')`, adminID)
-	execSQL(`INSERT INTO nodes(id,name,api_key,ip,role,status,publish_direct,tls_cert_file,tls_key_file,tls_domain) VALUES($1,'History live',$2,'169.254.219.2','exit','online',true,'/etc/node-agent/certs/cert.pem','/etc/node-agent/certs/key.pem',$3)`, node, nodeKey, tlsDomain)
+	execSQL(`INSERT INTO nodes(id,name,api_key,ip,role,status,publish_direct,tls_cert_file,tls_key_file,tls_domain) VALUES($1,'History live',$2,'169.254.219.2','exit','online',true,$3,$4,$5)`, node, nodeKey, "/etc/node-agent/certs/"+certFile, "/etc/node-agent/certs/"+keyFile, tlsDomain)
 	execSQL(`INSERT INTO inbounds(node_id,protocol,port,tag,settings) VALUES($1,'hysteria2',24443,'hysteria2','{}')`, node)
 	execSQL(`INSERT INTO node_groups(id,name) VALUES($1,'History live')`, group)
 	execSQL(`INSERT INTO node_group_nodes VALUES($1,$2)`, group, node)
@@ -339,7 +340,7 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 			historyLiveWrite(t, path, map[string]any{
 				"server": net.JoinHostPort(out.Server, fmt.Sprint(out.ServerPort)),
 				"auth":   out.Password,
-				"tls":    map[string]any{"sni": out.TLS.ServerName, "ca": certDir + "/cert.pem"},
+				"tls":    map[string]any{"sni": out.TLS.ServerName, "ca": filepath.Join(certDir, certFile)},
 				"socks5": map[string]any{"listen": fmt.Sprintf("0.0.0.0:%d", port)},
 			})
 			hyClient := historyLiveStart(t, dir, name, nil, "ip", "netns", "exec", ns, filepath.Join(binaries, "hysteria"), "client", "--config", path)
@@ -633,7 +634,7 @@ func verifyHysteriaLiveUDP(t *testing.T, socksAddress string, mbps int) {
 		if alone < 0.6*limit || alone > 1.3*limit {
 			t.Fatalf("%d Mbps Hysteria2 UDP %s delivered %.0f bps from %.0f bps offered", mbps, direction, alone, 3*limit)
 		}
-		tcp, udp := measureHysteriaLiveFlows(t, socksAddress, upload, true, 0.6*limit)
+		tcp, udp := measureHysteriaLiveFlows(t, socksAddress, upload, true, 3*limit)
 		if tcp <= 0 || udp <= 0 || tcp+udp < 0.6*limit || tcp+udp > 1.35*limit {
 			t.Fatalf("%d Mbps Hysteria2 TCP and UDP %s do not share one budget: tcp %.0f bps, udp %.0f bps", mbps, direction, tcp, udp)
 		}
