@@ -12,9 +12,9 @@
 # same command scripts/uninstall.sh runs) and confirming the node is actually
 # gone from the panel and its API key is rejected afterward.
 #
-# The VMess/Trojan/Shadowsocks/WireGuard legs are retained but off by default:
-# a node serves one protocol now, so they cannot share this node. Run them with
-# E2E_LEGACY_PROTOCOLS=1 against a build without that constraint.
+# VMess, Trojan, Shadowsocks and WireGuard have separate live subscription
+# tests in the Actions workflow. The optional E2E_LEGACY_PROTOCOLS legs below
+# exercise earlier builds that allowed multiple inbounds on one node.
 #
 # This intentionally does NOT exercise ACME/Let's Encrypt (IssueCertificate):
 # that requires a real public domain reachable from the internet on port 80,
@@ -49,8 +49,7 @@ set -euo pipefail
 
 # A node now serves one protocol (AdminInboundHandler.Create plus a unique index
 # on inbounds.node_id), so the VMess/Trojan/Shadowsocks/WireGuard legs can no
-# longer share this node. Kept, not deleted - they are the only data-plane
-# coverage those protocols have - and run with E2E_LEGACY_PROTOCOLS=1.
+# longer share this node. Only enable the legacy legs with an earlier build.
 LEGACY_PROTOCOLS="${E2E_LEGACY_PROTOCOLS:-0}"
 
 WORKDIR=$(mktemp -d)

@@ -154,7 +154,8 @@ func singboxVMess(node NodeInfo, userUUID string) map[string]interface{} {
 			"path": wsPath,
 		},
 		"tls": map[string]interface{}{
-			"enabled": true,
+			"enabled":     true,
+			"server_name": node.tlsName(),
 		},
 	}
 }
@@ -167,7 +168,8 @@ func singboxTrojan(node NodeInfo, userUUID string) map[string]interface{} {
 		"server_port": node.Port,
 		"password":    userUUID,
 		"tls": map[string]interface{}{
-			"enabled": true,
+			"enabled":     true,
+			"server_name": node.tlsName(),
 		},
 	}
 }

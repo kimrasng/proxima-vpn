@@ -1,8 +1,8 @@
 name: E2E (node-agent <-> server)
 
-# Real clients and exit nodes on GitHub's Linux VMs. The VLESS jobs use the
-# existing full, direct and relay scenarios. The auxiliary job enables the
-# WireGuard and Hysteria2 Linux proofs with disposable namespaces and databases.
+# Real clients and exit nodes on GitHub's Linux VMs. The VLESS jobs cover
+# full, direct and relay scenarios. The auxiliary job covers WireGuard,
+# Hysteria2 and the other Xray protocols in disposable Linux namespaces.
 
 on:
   workflow_dispatch: {}
@@ -232,7 +232,7 @@ jobs:
           install -m 0755 "$RUNNER_TEMP"/hysteria2/proxima-hysteria2-*-linux-amd64 "$binaries/hysteria"
           test "$("$binaries/hysteria" device-bandwidth-capabilities)" = device-bandwidth-v1
 
-      - name: Verify auxiliary subscription limits through the API and agent
+      - name: Verify protocol traffic and plan limits through the API and agent
         shell: bash
         env:
           POSTGRES_NETWORK: ${{ job.services.postgres.network }}
@@ -245,12 +245,17 @@ jobs:
             debian:bookworm-slim sh -ec '
               apt-get update -qq
               apt-get install -y -qq --no-install-recommends iproute2 nftables wireguard-tools curl python3 procps util-linux openssl redis-server ca-certificates iperf3
-              /proof/subscription.test -test.v -test.timeout=16m \
-                -test.run "^(TestWireGuardRealAgent(TrafficQuota|SpeedLimit)|TestSingboxHysteriaRealAgentLifecycle|TestHysteria2RealAgent(TrafficQuota|SpeedLimit))$"
+              /proof/subscription.test -test.v -test.timeout=20m \
+                -test.run "^(TestWireGuardRealAgent(TrafficQuota|SpeedLimit)|TestSingboxHysteriaRealAgentLifecycle|TestHysteria2RealAgent(TrafficQuota|SpeedLimit)|TestXrayRealAgentProtocols)$"
             ' | tee "$binaries/subscription.log"
           for proof in TestWireGuardRealAgentTrafficQuota TestWireGuardRealAgentSpeedLimit TestSingboxHysteriaRealAgentLifecycle \
             TestHysteria2RealAgentTrafficQuota TestHysteria2RealAgentSpeedLimit; do
             grep -q "^--- PASS: $proof " "$binaries/subscription.log"
+          done
+          for protocol in vmess_ws trojan_tls shadowsocks; do
+            for proof in tcp udp rejects_unknown_credential; do
+              grep -Eq "^[[:space:]]*--- PASS: TestXrayRealAgentProtocols/$protocol/$proof " "$binaries/subscription.log"
+            done
           done
 
       - name: Upload auxiliary E2E results
