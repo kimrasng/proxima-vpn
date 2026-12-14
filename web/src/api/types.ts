@@ -1174,7 +1174,7 @@ export interface AdminOrderAudit {
 
 export interface TrafficStats {
   traffic_used: number;
-  traffic_limit?: number;
+  traffic_limit?: number | null;
   percentage: number;
   plan_expires_at?: string;
   days_remaining?: number;

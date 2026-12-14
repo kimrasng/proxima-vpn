@@ -57,7 +57,7 @@ export default function Traffic() {
     );
   }
 
-  if (!stats || (!stats.traffic_limit && stats.traffic_used === 0)) {
+  if (!stats || (stats.traffic_limit == null && stats.traffic_used === 0)) {
     return (
       <ContentLayout header={<Header variant="h1" description={t("user.traffic.description")}>{t("user.traffic.title")}</Header>}>
         <SpaceBetween size="l">
@@ -73,7 +73,7 @@ export default function Traffic() {
   }
 
   const usedFormatted = formatBytes(stats.traffic_used);
-  const limitFormatted = stats.traffic_limit ? formatBytes(stats.traffic_limit) : "∞";
+  const limitFormatted = stats.traffic_limit == null ? "∞" : formatBytes(stats.traffic_limit);
   const percentage = stats.percentage ?? 0;
 
   return (
@@ -85,7 +85,7 @@ export default function Traffic() {
             <ProgressBar
               value={percentage}
               description={`${usedFormatted} / ${limitFormatted}`}
-              additionalInfo={stats.traffic_limit ? t("user.dashboard.trafficRemaining", { remaining: formatBytes(Math.max(0, stats.traffic_limit - stats.traffic_used)) }) : undefined}
+              additionalInfo={stats.traffic_limit == null ? undefined : t("user.dashboard.trafficRemaining", { remaining: formatBytes(Math.max(0, stats.traffic_limit - stats.traffic_used)) })}
               status={percentage >= 100 ? "error" : "in-progress"}
             />
             <ColumnLayout columns={3} variant="text-grid">

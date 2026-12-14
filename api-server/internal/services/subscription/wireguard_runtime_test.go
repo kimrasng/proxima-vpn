@@ -32,14 +32,27 @@ import (
 //	client namespace  198.18.0.2    <-> 198.18.0.1    agent namespace
 //	target namespace  192.0.2.2     <-> 192.0.2.1     agent namespace
 func TestWireGuardRealAgentTrafficQuota(t *testing.T) {
+	testWireGuardRealAgent(t, false)
+}
+
+func TestWireGuardRealAgentSpeedLimit(t *testing.T) {
+	testWireGuardRealAgent(t, true)
+}
+
+func testWireGuardRealAgent(t *testing.T, speed bool) {
+	t.Helper()
 	binaries := os.Getenv("HISTORY_LIVE_BINARIES")
 	if binaries == "" {
-		t.Skip("HISTORY_LIVE_BINARIES enables real Linux WireGuard quota proof")
+		t.Skip("HISTORY_LIVE_BINARIES enables real Linux WireGuard tests")
 	}
 	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
 		t.Fatal("live proof requires owned Linux root namespace privileges")
 	}
-	for _, tool := range []string{"ip", "wg", "wg-quick", "nft", "sysctl", "unshare", "curl", "python3", "redis-server"} {
+	tools := []string{"ip", "wg", "wg-quick", "nft", "sysctl", "unshare", "curl", "python3", "redis-server"}
+	if speed {
+		tools = append(tools, "iperf3", "ss")
+	}
+	for _, tool := range tools {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Fatalf("live WireGuard proof requires %s: %v", tool, err)
 		}
@@ -107,7 +120,7 @@ func TestWireGuardRealAgentTrafficQuota(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	node, group, plan, chain, user := crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID()
+	node, group, plan, chain, user, admin := crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID(), crypto.NewUUID()
 	nodeKey, subToken := crypto.NewUUID(), crypto.NewUUID()
 	execSQL := func(sql string, args ...any) {
 		t.Helper()
@@ -119,7 +132,12 @@ func TestWireGuardRealAgentTrafficQuota(t *testing.T) {
 	execSQL(`INSERT INTO inbounds(node_id,protocol,port,tag,settings) VALUES($1,'wireguard',$2,'wireguard',$3)`, node, wgPort, string(settings))
 	execSQL(`INSERT INTO node_groups(id,name) VALUES($1,'WireGuard live')`, group)
 	execSQL(`INSERT INTO node_group_nodes VALUES($1,$2)`, group, node)
-	execSQL(`INSERT INTO plans(id,name,duration_days,node_group_id,traffic_limit,max_devices) VALUES($1,'WireGuard live',30,$2,$3,1)`, plan, group, quota)
+	var trafficLimit any
+	if !speed {
+		trafficLimit = quota
+	}
+	execSQL(`INSERT INTO plans(id,name,duration_days,node_group_id,traffic_limit,max_devices) VALUES($1,'WireGuard live',30,$2,$3,1)`, plan, group, trafficLimit)
+	execSQL(`INSERT INTO admins(id,email,password_hash) VALUES($1,'wireguard-admin@example.test','unused')`, admin)
 	execSQL(`INSERT INTO users(id,email,password_hash,sub_token,plan_id,is_active,status,traffic_used) VALUES($1,'wireguard-live@example.test','unused',$2,$3,true,'active',0)`, user, subToken, plan)
 	execSQL(`INSERT INTO node_chains(id,name,exit_node_id,exit_port,transport,health) VALUES($1,'WireGuard live',$2,$3,'udp','healthy')`, chain, node, wgPort)
 	execSQL(`INSERT INTO node_group_chains(node_group_id,chain_id) VALUES($1,$2)`, group, chain)
@@ -138,6 +156,15 @@ func TestWireGuardRealAgentTrafficQuota(t *testing.T) {
 	userToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
 	if err != nil {
 		t.Fatal(err)
+	}
+	adminClaims := handlers.AdminClaims{AdminID: admin, Email: "wireguard-admin@example.test", RegisteredClaims: claims.RegisteredClaims}
+	adminToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, adminClaims).SignedString([]byte(secret))
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatePlan := func(field string, value int) {
+		t.Helper()
+		historyLiveJSON(t, base, "PUT", "/api/v1/admin/plans/"+plan, adminToken, "", map[string]int{field: value}, 200, nil)
 	}
 	milestone("api_ready")
 
@@ -230,6 +257,13 @@ func TestWireGuardRealAgentTrafficQuota(t *testing.T) {
 	stopFetch()
 	milestone("payload_delivered")
 
+	if speed {
+		verifyWireGuardLivePlanSpeeds(t, ctx, agentNS, clientNS, targetNS, device.WGAddress, func(mbps int) {
+			updatePlan("speed_limit", mbps)
+		})
+		return
+	}
+
 	// One statement keeps the account total and its traffic log consistent.
 	accounted := func() (used, up, down int64) {
 		t.Helper()
@@ -274,8 +308,108 @@ func TestWireGuardRealAgentTrafficQuota(t *testing.T) {
 	if finalUsed < used || finalUsed != finalUp+finalDown {
 		t.Fatalf("persisted account usage changed inconsistently: before=%d after=%d upload=%d download=%d", used, finalUsed, finalUp, finalDown)
 	}
-	t.Logf("LIVE_WIREGUARD_QUOTA_PASS agent_pid=%d usage=%d limit=%d elapsed=%s",
+	updatePlan("traffic_limit", 0)
+	wireGuardLiveText(t, base+profilePath, userToken, 404)
+	for _, stats := range []struct{ path, token string }{
+		{"/api/v1/user/traffic", userToken},
+		{"/api/v1/admin/users/" + user + "/traffic", adminToken},
+	} {
+		var traffic struct {
+			Limit      *int64  `json:"traffic_limit"`
+			Percentage float64 `json:"percentage"`
+			Unlimited  bool    `json:"unlimited"`
+		}
+		historyLiveJSON(t, base, "GET", stats.path, stats.token, "", nil, 200, &traffic)
+		if traffic.Limit == nil || *traffic.Limit != 0 || traffic.Unlimited || traffic.Percentage != 100 {
+			t.Fatalf("%s did not report a zero-byte quota as exhausted: %+v", stats.path, traffic)
+		}
+	}
+	updatePlan("traffic_limit", 1<<20)
+	wireGuardLiveEventually(t, ctx, "peer restored after increasing the plan allowance", func() bool {
+		allowed, ok := kernelPeer()
+		return ok && allowed == device.WGAddress
+	})
+	if restored := wireGuardLiveProfile(wireGuardLiveText(t, base+profilePath, userToken, 200)); restored["PrivateKey"] != profile["PrivateKey"] {
+		t.Fatal("raising the allowance changed the device credential")
+	}
+	restoreCtx, stopRestore := context.WithTimeout(ctx, 20*time.Second)
+	defer stopRestore()
+	wireGuardLiveEventually(t, restoreCtx, "tunnel traffic after increasing the plan allowance", func() bool {
+		body, err := fetch()
+		return err == nil && bytes.Equal(body, payload)
+	})
+	t.Logf("LIVE_WIREGUARD_QUOTA_PASS agent_pid=%d usage=%d limit=%d restored=true elapsed=%s",
 		agent.cmd.Process.Pid, finalUsed, quota, time.Since(started).Round(time.Millisecond))
+}
+
+func verifyWireGuardLivePlanSpeeds(t *testing.T, ctx context.Context, agentNS, clientNS, targetNS, address string, update func(int)) {
+	t.Helper()
+	prefix := "peer_" + strings.ReplaceAll(strings.TrimSuffix(address, "/32"), ".", "_") + "_"
+	// Watch the rules the agent installed before collecting the next sample.
+	for _, mbps := range []int{1, 2, 0} {
+		update(mbps)
+		wireGuardLiveEventually(t, ctx, fmt.Sprintf("agent applied %d Mbps", mbps), func() bool {
+			output, err := exec.CommandContext(ctx, "ip", "netns", "exec", agentNS, "nft", "list", "chain", "ip", "proxima_wireguard", "speed_limit").CombinedOutput()
+			if err != nil {
+				t.Fatalf("read WireGuard speed rules: %v: %s", err, output)
+			}
+			rules := string(output)
+			if mbps == 0 {
+				return !strings.Contains(rules, prefix)
+			}
+			policy := fmt.Sprintf("%s%d_", prefix, mbps)
+			return strings.Contains(rules, policy+"upload") && strings.Contains(rules, policy+"download")
+		})
+		for _, direction := range []string{"upload", "download"} {
+			bps := wireGuardLiveRate(t, ctx, clientNS, targetNS, direction)
+			if mbps == 0 {
+				if bps < 4_000_000 {
+					t.Fatalf("clearing the plan limit left WireGuard %s at %.0f bps", direction, bps)
+				}
+			} else if limit := float64(mbps) * 1_000_000; bps < 0.65*limit || bps > 1.10*limit {
+				t.Fatalf("%d Mbps plan: WireGuard %s at %.0f bps", mbps, direction, bps)
+			}
+			t.Logf("WireGuard speed limit=%d Mbps direction=%s received=%.0f bps", mbps, direction, bps)
+		}
+	}
+}
+
+func wireGuardLiveRate(t *testing.T, ctx context.Context, clientNS, targetNS, direction string) float64 {
+	t.Helper()
+	// Give the buckets time to refill before iperf3's UDP setup datagram.
+	time.Sleep(2 * time.Second)
+	server := exec.CommandContext(ctx, "ip", "netns", "exec", targetNS, "iperf3", "-s", "-1", "-B", "192.0.2.2")
+	server.Stderr = os.Stderr
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = server.Process.Kill(); _ = server.Wait() }()
+	ready, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	wireGuardLiveEventually(t, ready, "iperf3 target listener", func() bool {
+		out, err := exec.CommandContext(ready, "ip", "netns", "exec", targetNS, "ss", "-ltn").Output()
+		return err == nil && strings.Contains(string(out), ":5201")
+	})
+	args := []string{"netns", "exec", clientNS, "iperf3", "-c", "192.0.2.2", "-u", "-b", "8M", "-l", "1100", "-O", "2", "-t", "4", "-J"}
+	if direction == "download" {
+		args = append(args, "-R")
+	}
+	out, err := exec.CommandContext(ctx, "ip", args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("iperf3 %s: %v: %s", direction, err, out)
+	}
+	var result struct {
+		Error string `json:"error"`
+		End   struct {
+			SumReceived struct {
+				Rate float64 `json:"bits_per_second"`
+			} `json:"sum_received"`
+		} `json:"end"`
+	}
+	if err := json.Unmarshal(out, &result); err != nil || result.Error != "" || result.End.SumReceived.Rate <= 0 {
+		t.Fatalf("iperf3 %s did not measure a UDP receiver rate: %v: %s", direction, err, out)
+	}
+	return result.End.SumReceived.Rate
 }
 
 // wireGuardLiveLink joins two owned namespaces with an addressed veth pair.

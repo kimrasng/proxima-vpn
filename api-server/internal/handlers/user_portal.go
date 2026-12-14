@@ -228,8 +228,11 @@ func (h *UserPortalHandler) GetTrafficStats(c *fiber.Ctx) error {
 	}
 
 	var percentage float64
-	if trafficLimit != nil && *trafficLimit > 0 {
-		percentage = math.Min(float64(trafficUsed)/float64(*trafficLimit)*100, 100)
+	if trafficLimit != nil {
+		percentage = 100
+		if *trafficLimit > 0 {
+			percentage = math.Min(float64(trafficUsed)/float64(*trafficLimit)*100, 100)
+		}
 	}
 
 	var daysRemaining int

@@ -21,3 +21,12 @@ type NodeInfo struct {
 	NodeID string
 	Tags   []string
 }
+
+// tlsName is the name a VMess or Trojan client verifies the server's
+// certificate against; profiles built without one fall back to the address.
+func (n NodeInfo) tlsName() string {
+	if n.ServerName != "" {
+		return n.ServerName
+	}
+	return n.IP
+}

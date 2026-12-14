@@ -43,7 +43,7 @@ func (m *CertManager) ObtainOrRenew(ctx context.Context) (certPath, keyPath stri
 	certPath = filepath.Join(m.certDir, m.domain+".crt")
 	keyPath = filepath.Join(m.certDir, m.domain+".key")
 
-	if m.certIsValid(certPath) {
+	if m.certIsValid(certPath, keyPath) {
 		return certPath, keyPath, nil
 	}
 
@@ -122,30 +122,17 @@ func (m *CertManager) renewLoop(ctx context.Context) {
 	}
 }
 
-func (m *CertManager) certIsValid(certPath string) bool {
-	data, err := os.ReadFile(certPath)
+func (m *CertManager) certIsValid(certPath, keyPath string) bool {
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
-		return false
-	}
-
-	pair, err := tls.X509KeyPair(data, data)
-	if err != nil {
-		// Try loading just the cert
-		certs, err := x509.ParseCertificates(data)
-		if err != nil || len(certs) == 0 {
-			return false
-		}
-		return time.Until(certs[0].NotAfter) > renewBeforeDays*24*time.Hour
-	}
-
-	if len(pair.Certificate) == 0 {
 		return false
 	}
 	cert, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
+	if err != nil || cert.VerifyHostname(m.domain) != nil {
 		return false
 	}
-	return time.Until(cert.NotAfter) > renewBeforeDays*24*time.Hour
+	now := time.Now()
+	return !now.Before(cert.NotBefore) && cert.NotAfter.After(now.Add(renewBeforeDays*24*time.Hour))
 }
 
 // acmeUser implements registration.User for lego.

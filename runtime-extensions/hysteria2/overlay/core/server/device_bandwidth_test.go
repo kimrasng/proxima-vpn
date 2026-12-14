@@ -21,8 +21,10 @@ func (bandwidthTestUDP) WriteTo(p []byte, _ string) (int, error) { return len(p)
 func TestDeviceBandwidthSharesTCPAndUDPByDirection(t *testing.T) {
 	now := time.Now()
 	limiter := devicebandwidth.NewLocalLimiter(func() time.Time { return now })
-	limiter.SetRates(map[string]int{"metered": 1, "independent": 1})
-	bandwidth := &DeviceBandwidth{limited: map[string]struct{}{"metered": {}, "independent": {}}, limiter: limiter}
+	rates := map[string]int{"metered": 1, "independent": 1}
+	limiter.SetRates(rates)
+	bandwidth := NewDeviceBandwidth(rates)
+	bandwidth.limiter = limiter
 	tcp := bandwidth.tcp(t.Context(), "metered", bandwidthTestTCP{})
 	udp := bandwidth.udp(t.Context(), "metered", bandwidthTestUDP{})
 	payload := make([]byte, 8192)

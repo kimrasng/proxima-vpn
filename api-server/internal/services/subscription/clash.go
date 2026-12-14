@@ -315,20 +315,21 @@ func clashVMessWS(node NodeInfo, uuid string) map[string]any {
 	}
 
 	return map[string]any{
-		"name":    node.Name,
-		"type":    "vmess",
-		"server":  node.IP,
-		"port":    node.Port,
-		"uuid":    uuid,
-		"alterId": 0,
-		"cipher":  "auto",
-		"tls":     true,
-		"udp":     false,
-		"network": "ws",
+		"name":       node.Name,
+		"type":       "vmess",
+		"server":     node.IP,
+		"port":       node.Port,
+		"uuid":       uuid,
+		"alterId":    0,
+		"cipher":     "auto",
+		"tls":        true,
+		"servername": node.tlsName(),
+		"udp":        false,
+		"network":    "ws",
 		"ws-opts": map[string]any{
 			"path": wsPath,
 			"headers": map[string]any{
-				"Host": node.IP,
+				"Host": node.tlsName(),
 			},
 		},
 	}
@@ -342,7 +343,7 @@ func clashTrojan(node NodeInfo, uuid string) map[string]any {
 		"port":     node.Port,
 		"password": uuid,
 		"udp":      false,
-		"sni":      node.IP,
+		"sni":      node.tlsName(),
 	}
 }
 

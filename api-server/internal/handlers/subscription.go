@@ -67,9 +67,11 @@ type subscriptionNode struct {
 	TLSKeyFile            *string
 	TLSDomain             string
 	VmessPort             *int
+	VmessSettings         json.RawMessage
 	TrojanPort            *int
 	SSPort                *int
 	SSPassword            *string
+	SSSettings            json.RawMessage
 	WGPort                *int
 	WGServerPrivateKey    *string
 	HY2Port               *int
@@ -113,6 +115,17 @@ func (n subscriptionNode) dialHost() string {
 		return strings.TrimSpace(n.EntryHost)
 	}
 	return n.IP
+}
+
+// tlsServerName is the name VMess and Trojan clients verify: the domain the
+// exit's certificate was requested for, wherever the client dials. A relay
+// forwards TLS untouched, so the exit's certificate is what it presents.
+// Certificates reported without a requested domain keep the dialled address.
+func (n subscriptionNode) tlsServerName() string {
+	if host, err := parseSubscriptionHostname(n.TLSDomain); err == nil {
+		return host
+	}
+	return n.dialHost()
 }
 
 // GetSubscription serves /sub/{sub_token}/{second}. The second segment is
@@ -191,7 +204,7 @@ func (h *SubscriptionHandler) subscriptionNodes(ctx context.Context, planID, lan
 		`SELECT n.id, c.id, COALESCE(NULLIF(nl.name, ''), CASE WHEN c.entry_node_id IS NULL AND c.relay_pool_id IS NULL THEN n.name END, NULLIF(c.name, ''), n.name), host(n.ip), n.port, n.public_port, n.tier_port, n.status,
 		        n.reality_public_key, n.reality_short_id,
 		        n.tls_cert_file, n.tls_key_file, n.tls_domain,
-		        vmessib.port, trojanib.port, ssib.port, ssib.settings->>'password',
+		        vmessib.port, vmessib.settings, trojanib.port, ssib.port, ssib.settings->>'password', ssib.settings,
 		        wgib.port, wgib.settings->>'private_key',
 		        hy2ib.port,
 		        COALESCE(CASE WHEN c.entry_node_id IS NOT NULL THEN med.hostname ELSE c.entry_host END, ''),
@@ -215,7 +228,7 @@ func (h *SubscriptionHandler) subscriptionNodes(ctx context.Context, planID, lan
 		   FROM inbounds WHERE node_id = n.id AND enabled = true
 		 ) realityib ON true
 		 LEFT JOIN LATERAL (
-		     SELECT port FROM inbounds
+		     SELECT port, settings FROM inbounds
 		     WHERE node_id = n.id AND protocol = 'vmess_ws' AND enabled = true
 		     ORDER BY created_at LIMIT 1
 		 ) vmessib ON true
@@ -267,7 +280,7 @@ func (h *SubscriptionHandler) subscriptionNodes(ctx context.Context, planID, lan
 			&node.ID, &node.RouteID, &node.Name, &node.IP, &node.Port, &node.PublicPort, &node.TierPort,
 			&node.Status, &node.RealityPublicKey, &node.RealityShortID,
 			&node.TLSCertFile, &node.TLSKeyFile, &node.TLSDomain,
-			&node.VmessPort, &node.TrojanPort, &node.SSPort, &node.SSPassword,
+			&node.VmessPort, &node.VmessSettings, &node.TrojanPort, &node.SSPort, &node.SSPassword, &node.SSSettings,
 			&node.WGPort, &node.WGServerPrivateKey,
 			&node.HY2Port,
 			&node.EntryHost, &node.EntryPort, &node.ChainExitPort, &node.ChainTransport,
@@ -554,7 +567,7 @@ func subscriptionEligibility(user subscriptionUser) (int, string) {
 	if user.PlanExpiresAt != nil && user.PlanExpiresAt.Before(time.Now()) {
 		return fiber.StatusForbidden, "plan expired"
 	}
-	if user.TrafficLimit != nil && *user.TrafficLimit > 0 && user.TrafficUsed >= *user.TrafficLimit {
+	if user.TrafficLimit != nil && user.TrafficUsed >= *user.TrafficLimit {
 		return fiber.StatusForbidden, "traffic limit exceeded"
 	}
 	return 0, ""
@@ -642,20 +655,17 @@ func relayedNodeInfo(node subscriptionNode, deviceWGPrivateKey, deviceWGAddress 
 		info.RealityShortID = node.RealityShortID
 		info.ServerName = node.RealitySNI
 	case "vmess_ws":
-		info.WSPath = "/vmess"
+		info.WSPath = services.VmessWSPath(node.VmessSettings)
 		info.TLSEnabled = true
-		// The certificate has to cover the name the client dials, which is the
-		// entry host rather than the exit - see the wildcard requirement in
-		// docs; a per-exit certificate would not match.
-		info.ServerName = node.dialHost()
+		info.ServerName = node.tlsServerName()
 	case "trojan_tls":
 		info.TLSEnabled = true
-		info.ServerName = node.dialHost()
+		info.ServerName = node.tlsServerName()
 	case "shadowsocks":
 		if node.SSPassword == nil || *node.SSPassword == "" {
 			return subscription.NodeInfo{}, false
 		}
-		info.SSMethod = "2022-blake3-aes-128-gcm"
+		info.SSMethod = services.ShadowsocksMethod(node.SSSettings)
 		info.SSPassword = *node.SSPassword
 	case "wireguard":
 		if node.WGServerPrivateKey == nil || *node.WGServerPrivateKey == "" ||
@@ -740,9 +750,9 @@ func buildNodeInfoList(nodes []subscriptionNode, userUUID string, speedMbps int,
 				IP:         node.IP,
 				Port:       *node.VmessPort,
 				Protocol:   "vmess_ws",
-				WSPath:     "/vmess",
+				WSPath:     services.VmessWSPath(node.VmessSettings),
 				TLSEnabled: true,
-				ServerName: node.IP,
+				ServerName: node.tlsServerName(),
 			})
 		}
 
@@ -753,7 +763,7 @@ func buildNodeInfoList(nodes []subscriptionNode, userUUID string, speedMbps int,
 				Port:       *node.TrojanPort,
 				Protocol:   "trojan_tls",
 				TLSEnabled: true,
-				ServerName: node.IP,
+				ServerName: node.tlsServerName(),
 			})
 		}
 
@@ -763,7 +773,7 @@ func buildNodeInfoList(nodes []subscriptionNode, userUUID string, speedMbps int,
 				IP:         node.IP,
 				Port:       *node.SSPort,
 				Protocol:   "shadowsocks",
-				SSMethod:   "2022-blake3-aes-128-gcm",
+				SSMethod:   services.ShadowsocksMethod(node.SSSettings),
 				SSPassword: *node.SSPassword,
 			})
 		}
@@ -900,6 +910,7 @@ func buildMobileVLESSLink(uuid string, node subscription.NodeInfo) string {
 }
 
 func buildVMESSLink(uuid string, node subscriptionNode, port int, fragment string) string {
+	serverName := node.tlsServerName()
 	vmessConfig := map[string]interface{}{
 		"v":    "2",
 		"ps":   fragment + " VMess",
@@ -909,9 +920,10 @@ func buildVMESSLink(uuid string, node subscriptionNode, port int, fragment strin
 		"aid":  0,
 		"net":  "ws",
 		"type": "none",
-		"host": node.dialHost(),
-		"path": "/vmess",
+		"host": serverName,
+		"path": services.VmessWSPath(node.VmessSettings),
 		"tls":  "tls",
+		"sni":  serverName,
 	}
 	jsonBytes, _ := json.Marshal(vmessConfig)
 	return "vmess://" + base64.StdEncoding.EncodeToString(jsonBytes)
@@ -919,16 +931,17 @@ func buildVMESSLink(uuid string, node subscriptionNode, port int, fragment strin
 
 func buildTrojanLink(uuid string, node subscriptionNode, port int, fragment string) string {
 	return fmt.Sprintf(
-		"trojan://%s@%s:%d?security=tls&type=tcp#%s",
+		"trojan://%s@%s:%d?security=tls&type=tcp&sni=%s#%s",
 		uuid,
 		node.dialHost(),
 		port,
+		url.QueryEscape(node.tlsServerName()),
 		url.PathEscape(fragment+" Trojan"),
 	)
 }
 
 func buildSSLink(password string, node subscriptionNode, port int, fragment string) string {
-	method := "2022-blake3-aes-128-gcm"
+	method := services.ShadowsocksMethod(node.SSSettings)
 	userinfo := base64.URLEncoding.EncodeToString([]byte(method + ":" + password))
 	return fmt.Sprintf(
 		"ss://%s@%s:%d#%s",

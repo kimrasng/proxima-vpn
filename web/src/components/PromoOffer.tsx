@@ -42,7 +42,7 @@ export function PromoOffer({ promo, durationDays, showCampaign = true, onDuratio
   const discount = Math.min(baseCents, promo.max_discount_cents ? Math.min(rawDiscount, promo.max_discount_cents) : rawDiscount);
   const finalCents = trial ? 0 : Math.max(0, baseCents - discount);
   const stats = [
-    { label: t("user.plan.trafficLimit"), value: plan.traffic_limit ? formatBytes(plan.traffic_limit) : t("user.plan.unlimited") },
+    { label: t("user.plan.trafficLimit"), value: plan.traffic_limit == null ? t("user.plan.unlimited") : formatBytes(plan.traffic_limit) },
     { label: t("user.plan.speedLimit"), value: plan.speed_limit ? `${plan.speed_limit} Mbps` : t("user.plan.unlimited") },
     { label: t("user.plan.maxDevices"), value: String(plan.max_devices) },
   ];

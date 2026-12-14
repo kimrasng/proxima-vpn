@@ -169,6 +169,13 @@ func TestHysteria2PortalProfileMatchesReadiness(t *testing.T) {
 	if users := string(auxiliaryRequest(t, f.app, "GET", "/hysteria2/users?metering_ready=true", "", 200)); users != "[]" {
 		t.Fatal("Hysteria2 device remained eligible after exhausting the traffic allowance")
 	}
+	if _, err := f.pool.Exec(t.Context(), `UPDATE plans SET traffic_limit = 0 WHERE id = $1`, f.planID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(t.Context(), `UPDATE users SET traffic_used = 0 WHERE id = $1`, userID); err != nil {
+		t.Fatal(err)
+	}
+	auxiliaryRequest(t, f.app, "GET", profile, "", 403)
 	if _, err := f.pool.Exec(t.Context(), `UPDATE plans SET traffic_limit = NULL WHERE id = $1`, f.planID); err != nil {
 		t.Fatal(err)
 	}

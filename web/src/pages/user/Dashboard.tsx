@@ -45,13 +45,14 @@ export default function Dashboard() {
   const expires = data?.plan_expires_at ? new Date(data.plan_expires_at) : null;
   const daysRemaining = expires ? Math.max(0, Math.ceil((expires.getTime() - Date.now()) / 86400000)) : null;
   const expired = data?.status === "expired" || (expires !== null && expires.getTime() <= Date.now());
-  const trafficLimit = data?.traffic_limit ?? 0;
-  const trafficPercentage = trafficLimit > 0 && data ? Math.min(100, data.traffic_used / trafficLimit * 100) : 0;
+  const trafficLimit = data?.traffic_limit ?? null;
+  const trafficPercentage = !data || trafficLimit === null ? 0 :
+    trafficLimit === 0 ? 100 : Math.min(100, data.traffic_used / trafficLimit * 100);
   const nextReset = data?.next_traffic_reset_at ? new Date(data.next_traffic_reset_at) : null;
   const untilReset = nextReset ? Math.max(0, nextReset.getTime() - Date.now()) : 0;
   const resetDays = Math.floor(untilReset / 86400000);
   const resetHours = Math.floor((untilReset % 86400000) / 3600000);
-  const canReset = hasPlan && !expired && trafficLimit > 0;
+  const canReset = hasPlan && !expired && (trafficLimit ?? 0) > 0;
   const resetAfterTerm = !!(nextReset && expires && nextReset.getTime() >= expires.getTime());
   const resetDate = nextReset?.toLocaleString(i18n.resolvedLanguage ?? i18n.language, { month: "long", day: "numeric", hour: "numeric", minute: "2-digit" }) ?? "";
   const dateFormat = (date: string | Date) => new Date(date).toLocaleDateString(i18n.resolvedLanguage ?? i18n.language);
@@ -145,9 +146,9 @@ export default function Dashboard() {
                     )}
                   <ColumnLayout columns={2} variant="text-grid">
                     <SpaceBetween size="xs">
-                      <Box variant="awsui-key-label">{t(trafficLimit > 0 ? "user.dashboard.monthlyRemaining" : "user.dashboard.monthlyTraffic")}</Box>
-                      <Box variant="h2">{formatBytes(trafficLimit > 0 ? Math.max(0, trafficLimit - data.traffic_used) : data.traffic_used)}</Box>
-                      {trafficLimit > 0 ? <>
+                      <Box variant="awsui-key-label">{t(trafficLimit === null ? "user.dashboard.monthlyTraffic" : "user.dashboard.monthlyRemaining")}</Box>
+                      <Box variant="h2">{formatBytes(trafficLimit === null ? data.traffic_used : Math.max(0, trafficLimit - data.traffic_used))}</Box>
+                      {trafficLimit !== null ? <>
                         <ProgressBar value={Math.max(0, 100 - trafficPercentage)}
                           ariaLabel={t("user.dashboard.monthlyRemaining")}
                           additionalInfo={t("user.dashboard.trafficUsedSummary", { used: formatBytes(data.traffic_used), limit: formatBytes(trafficLimit) })}

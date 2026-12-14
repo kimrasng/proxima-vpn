@@ -548,6 +548,7 @@ export default function PlanInfo() {
     : false;
 
   const hasPlan = !!profile?.plan_name && !isExpired;
+  const trafficLimit = profile?.traffic_limit ?? null;
   // Buying the plan the user already holds extends it: the server adds the new
   // term on top of the current expiry and keeps usage and the reset date.
   const isExtension = (planId: string) => hasPlan && profile?.plan_id === planId;
@@ -587,17 +588,17 @@ export default function PlanInfo() {
                 </StatusIndicator>
               </div>
               <div className="plan-current__metric">
-                <Box variant="awsui-key-label">{t(profile.traffic_limit ? "user.plan.current.dataLeft" : "user.plan.current.dataUsed")}</Box>
+                <Box variant="awsui-key-label">{t(trafficLimit === null ? "user.plan.current.dataUsed" : "user.plan.current.dataLeft")}</Box>
                 <Box variant="h2" padding="n">
-                  {profile.traffic_limit
-                    ? formatBytes(Math.max(0, profile.traffic_limit - profile.traffic_used))
+                  {trafficLimit !== null
+                    ? formatBytes(Math.max(0, trafficLimit - profile.traffic_used))
                     : formatBytes(profile.traffic_used) }
                 </Box>
-                {profile.traffic_limit ? (
+                {trafficLimit !== null ? (
                   <ProgressBar
-                    value={Math.max(0, 100 - Math.min(100, (profile.traffic_used / profile.traffic_limit) * 100))}
+                    value={trafficLimit === 0 ? 0 : Math.max(0, 100 - (profile.traffic_used / trafficLimit) * 100)}
                     ariaLabel={t("user.plan.current.dataLeft")}
-                    additionalInfo={t("user.plan.current.dataOf", { limit: formatBytes(profile.traffic_limit) })}
+                    additionalInfo={t("user.plan.current.dataOf", { limit: formatBytes(trafficLimit) })}
                   />
                 ) : (
                   <Box variant="small" color="text-body-secondary">{t("user.plan.current.unlimited")}</Box>
@@ -699,7 +700,7 @@ export default function PlanInfo() {
                   item.prices.find((price) => price.duration_days === selectedDurations[item.id]) ?? item.prices[0];
                 const savings = selectedPrice ? planSavings(item.prices, selectedPrice.duration_days) : null;
                 const stats = [
-                  { label: t("user.plan.trafficLimit"), value: item.traffic_limit ? formatBytes(item.traffic_limit) : t("user.plan.unlimited") },
+                  { label: t("user.plan.trafficLimit"), value: item.traffic_limit == null ? t("user.plan.unlimited") : formatBytes(item.traffic_limit) },
                   { label: t("user.plan.speedLimit"), value: item.speed_limit ? `${item.speed_limit} Mbps` : t("user.plan.unlimited") },
                   { label: t("user.plan.maxDevices"), value: String(item.max_devices) },
                 ];

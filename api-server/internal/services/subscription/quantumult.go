@@ -33,17 +33,23 @@ func buildQuantumultLine(node NodeInfo, userUUID string) string {
 			fmt.Sprintf("password=%s", userUUID),
 		}
 		if node.WSPath != "" {
-			parts = append(parts, "obfs=ws", fmt.Sprintf("obfs-host=%s", node.IP), fmt.Sprintf("obfs-uri=%s", node.WSPath))
+			obfs := "obfs=ws"
+			if node.TLSEnabled {
+				obfs = "obfs=wss"
+			}
+			parts = append(parts, obfs, fmt.Sprintf("obfs-host=%s", node.tlsName()), fmt.Sprintf("obfs-uri=%s", node.WSPath))
+		} else if node.TLSEnabled {
+			parts = append(parts, "obfs=over-tls", fmt.Sprintf("obfs-host=%s", node.tlsName()))
 		}
 		if node.TLSEnabled {
-			parts = append(parts, "over-tls=true", "tls-verification=false")
+			parts = append(parts, "tls-verification=false")
 		}
 		parts = append(parts, fmt.Sprintf("tag=%s", node.Name))
 		return strings.Join(parts, ", ")
 
 	case "trojan_tls":
-		return fmt.Sprintf("trojan=%s:%d, password=%s, over-tls=true, tls-verification=false, tag=%s",
-			node.IP, node.Port, userUUID, node.Name)
+		return fmt.Sprintf("trojan=%s:%d, password=%s, over-tls=true, tls-host=%s, tls-verification=false, tag=%s",
+			node.IP, node.Port, userUUID, node.tlsName(), node.Name)
 
 	case "shadowsocks":
 		return fmt.Sprintf("shadowsocks=%s:%d, method=%s, password=%s, tag=%s",

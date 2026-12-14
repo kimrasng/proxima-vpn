@@ -49,7 +49,7 @@ import {
 } from "./planFormModel";
 
 function formatTraffic(bytes: number | undefined, unlimited: string): string {
-  if (bytes == null || bytes === 0) return unlimited;
+  if (bytes == null) return unlimited;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
@@ -217,7 +217,7 @@ export default function Plans() {
       id: full.id,
       advertise: full.advertise ?? false,
       name: full.name,
-      traffic_limit: full.traffic_limit ? String(full.traffic_limit / (1024 * 1024 * 1024)) : "",
+      traffic_limit: full.traffic_limit == null ? "" : String(full.traffic_limit / (1024 * 1024 * 1024)),
       duration_days: String(full.duration_days),
       max_devices: String(full.max_devices),
       max_concurrent: full.max_concurrent == null ? "" : String(full.max_concurrent),

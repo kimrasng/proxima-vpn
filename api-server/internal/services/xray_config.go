@@ -614,19 +614,38 @@ func (s *XrayConfigService) buildTierVlessInbound(
 	}
 }
 
+// Defaults for inbounds saved without these settings. Subscriptions publish
+// the values below, so clients always match what the server runs.
+const (
+	DefaultVmessWSPath       = "/vmess"
+	DefaultShadowsocksMethod = "2022-blake3-aes-128-gcm"
+)
+
+// VmessWSPath is the WebSocket path a vmess_ws inbound serves.
+func VmessWSPath(settings json.RawMessage) string {
+	var s struct {
+		WSPath string `json:"ws_path"`
+	}
+	if err := json.Unmarshal(settings, &s); err != nil || s.WSPath == "" {
+		return DefaultVmessWSPath
+	}
+	return s.WSPath
+}
+
+// ShadowsocksMethod is the cipher a shadowsocks inbound serves.
+func ShadowsocksMethod(settings json.RawMessage) string {
+	var s struct {
+		Method string `json:"method"`
+	}
+	if err := json.Unmarshal(settings, &s); err != nil || s.Method == "" {
+		return DefaultShadowsocksMethod
+	}
+	return s.Method
+}
+
 func (s *XrayConfigService) buildVmessWS(ib inboundRow, clients []xrayClient, tlsCertFile, tlsKeyFile *string) (*xrayInbound, error) {
 	if tlsCertFile == nil || tlsKeyFile == nil || *tlsCertFile == "" || *tlsKeyFile == "" {
 		return nil, fmt.Errorf("vmess_ws requires TLS certificates")
-	}
-
-	var settings struct {
-		WSPath string `json:"ws_path"`
-	}
-	if err := json.Unmarshal(ib.Settings, &settings); err != nil {
-		settings.WSPath = "/vmess"
-	}
-	if settings.WSPath == "" {
-		settings.WSPath = "/vmess"
 	}
 
 	vmessSettings, _ := json.Marshal(xrayVmessInboundSettings{
@@ -647,7 +666,7 @@ func (s *XrayConfigService) buildVmessWS(ib inboundRow, clients []xrayClient, tl
 				},
 			},
 			WSSettings: &xrayWSSettings{
-				Path: settings.WSPath,
+				Path: VmessWSPath(ib.Settings),
 			},
 		},
 		Sniffing: &xraySniffing{
@@ -695,9 +714,7 @@ func (s *XrayConfigService) buildShadowsocks(ib inboundRow) (*xrayInbound, error
 	if err := json.Unmarshal(ib.Settings, &settings); err != nil {
 		return nil, fmt.Errorf("invalid shadowsocks settings: %w", err)
 	}
-	if settings.Method == "" {
-		settings.Method = "2022-blake3-aes-128-gcm"
-	}
+	settings.Method = ShadowsocksMethod(ib.Settings)
 	if settings.Password == "" {
 		return nil, fmt.Errorf("shadowsocks requires a password in settings")
 	}
