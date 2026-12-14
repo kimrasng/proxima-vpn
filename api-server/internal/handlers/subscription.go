@@ -554,7 +554,7 @@ func subscriptionEligibility(user subscriptionUser) (int, string) {
 	if user.PlanExpiresAt != nil && user.PlanExpiresAt.Before(time.Now()) {
 		return fiber.StatusForbidden, "plan expired"
 	}
-	if user.TrafficLimit != nil && *user.TrafficLimit > 0 && user.TrafficUsed >= *user.TrafficLimit {
+	if user.TrafficLimit != nil && user.TrafficUsed >= *user.TrafficLimit {
 		return fiber.StatusForbidden, "traffic limit exceeded"
 	}
 	return 0, ""

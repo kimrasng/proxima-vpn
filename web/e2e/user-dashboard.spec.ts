@@ -234,7 +234,7 @@ test.describe("mocked user dashboard and purchase journey", () => {
   test("zero usage and unlimited allowances remain an active plan, not a no-plan state", async ({ page }) => {
     const state = await mockDashboard(page);
     state.summary = {
-      ...overview, traffic_used: 0, traffic_limit: 0, plan_expires_at: null,
+      ...overview, traffic_used: 0, traffic_limit: null, plan_expires_at: null,
       devices: 0, max_devices: 0, online: 0, online_ips: 0, max_concurrent: 0,
     };
     await openOverview(page);
@@ -247,6 +247,15 @@ test.describe("mocked user dashboard and purchase journey", () => {
     await expect(page.getByRole("heading", { name: en.user.dashboard.noPlanTitle, exact: true })).toHaveCount(0);
     await expect(page.getByText(en.user.dashboard.connectNeedsPlan, { exact: true })).toHaveCount(0);
     await expect(page.getByRole("progressbar")).toHaveCount(0);
+  });
+
+  test("a zero-byte quota displays zero remaining data for an active plan", async ({ page }) => {
+    const state = await mockDashboard(page);
+    state.summary = { ...overview, traffic_used: 0, traffic_limit: 0 };
+    await openOverview(page);
+    await expect(page.getByRole("heading", { name: "Everyday Plus", exact: true })).toBeVisible();
+    await expect(page.getByText(en.user.dashboard.trafficUnlimited, { exact: true })).toHaveCount(0);
+    await expect(page.getByText("0 B of 0 B used this month", { exact: true })).toBeVisible();
   });
 
   test("independent API failures preserve the plan and healthy sections; retries recover only their resource", async ({ page }) => {

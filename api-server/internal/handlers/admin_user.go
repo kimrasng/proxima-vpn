@@ -589,10 +589,8 @@ func (h *AdminUserHandler) GetTraffic(c *fiber.Ctx) error {
 		})
 	}
 
-	// A plan with no limit and a plan with a zero limit are both "no ceiling":
-	// reporting either as 0 remaining would show an unlimited user as exhausted.
 	resp := userTrafficResponse{TrafficUsed: used, TrafficLimit: limit}
-	if limit == nil || *limit <= 0 {
+	if limit == nil {
 		resp.Unlimited = true
 	} else {
 		remaining := *limit - used
@@ -600,7 +598,10 @@ func (h *AdminUserHandler) GetTraffic(c *fiber.Ctx) error {
 			remaining = 0
 		}
 		resp.TrafficRemaining = &remaining
-		resp.Percentage = math.Min(float64(used)/float64(*limit)*100, 100)
+		resp.Percentage = 100
+		if *limit > 0 {
+			resp.Percentage = math.Min(float64(used)/float64(*limit)*100, 100)
+		}
 	}
 
 	window := services.ParseTrafficWindow(c.Query("window", string(services.WindowMonth)))

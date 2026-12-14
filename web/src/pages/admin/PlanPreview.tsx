@@ -29,7 +29,7 @@ export default function PlanPreview({ form }: { form: PlanForm }) {
           {savings && <Badge color="green">{t("user.plan.order.savings", { percent: savings.percent })}</Badge>}
         </SpaceBetween> : <Box color="text-body-secondary">{t("admin.plans.editor.noPrices")}</Box>}
         <SpaceBetween size="s">
-          <Box><Box variant="awsui-key-label">{t("admin.plans.editor.monthlyTraffic")}</Box>{Number(form.traffic_limit) > 0 ? `${form.traffic_limit} GB` : "∞"}</Box>
+          <Box><Box variant="awsui-key-label">{t("admin.plans.editor.monthlyTraffic")}</Box>{form.traffic_limit.trim() ? `${form.traffic_limit} GB` : "∞"}</Box>
           <Box><Box variant="awsui-key-label">{t("admin.plans.form.maxDevices")}</Box>{form.max_devices || "—"}</Box>
           <Box><Box variant="awsui-key-label">{t("admin.plans.form.speedLimit")}</Box>{Number(form.speed_limit) > 0 ? `${form.speed_limit} Mbps` : "∞"}</Box>
           {features.map((row, index) => <SpaceBetween key={index} direction="horizontal" size="xs"><Icon name={row.included ? "status-positive" : "status-negative"} /><span>{row.label}</span></SpaceBetween>)}

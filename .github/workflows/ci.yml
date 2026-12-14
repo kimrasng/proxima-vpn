@@ -160,6 +160,12 @@ jobs:
           echo "all API calls are versioned"
       - name: Build
         run: cd web && npm run build
+      - name: Verify portal subscription and traffic behavior in Chromium
+        working-directory: web
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test --project=user-portal --retries=0 \
+            user-dashboard.spec.ts user-subscription-domains.spec.ts
 
   # release-publisher and server-updater are separate Go modules outside
   # go.work, so the backend job's builds never touch them. They gate live
