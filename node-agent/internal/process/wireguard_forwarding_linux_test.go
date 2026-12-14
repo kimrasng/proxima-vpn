@@ -128,35 +128,46 @@ func verifyWireGuardSpeed(t *testing.T, manager *WireGuardManager, run func(stri
 	if err := manager.ApplySpeedLimits(t.Context(), map[netip.Addr]int{netip.MustParseAddr("10.66.0.2"): 1}); err != nil {
 		t.Fatal(err)
 	}
-	iperf := exec.Command("ip", "netns", "exec", "wg-target", "iperf3", "-s", "-B", "192.0.2.2")
-	if err := iperf.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = iperf.Process.Kill(); _ = iperf.Wait() })
-	for deadline := time.Now().Add(3 * time.Second); ; {
-		if strings.Contains(run("ip", "netns", "exec", "wg-target", "ss", "-ltn"), ":5201") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("iperf3 did not open its listener")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
 	measure := func(extra ...string) float64 {
+		t.Helper()
+		iperf := exec.Command("ip", "netns", "exec", "wg-target", "iperf3", "-s", "-1", "-B", "192.0.2.2")
+		iperf.Stderr = os.Stderr
+		if err := iperf.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = iperf.Process.Kill(); _ = iperf.Wait() }()
+		for deadline := time.Now().Add(3 * time.Second); ; {
+			if strings.Contains(run("ip", "netns", "exec", "wg-target", "ss", "-ltn"), ":5201") {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("iperf3 did not open its listener")
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
 		args := []string{"netns", "exec", "wg-client", "iperf3", "-c", "192.0.2.2", "-u", "-b", "8M", "-l", "1100", "-O", "2", "-t", "5", "-J"}
 		var result struct {
-			End struct {
+			Error string `json:"error"`
+			End   struct {
 				SumReceived struct {
 					Rate float64 `json:"bits_per_second"`
 				} `json:"sum_received"`
 			} `json:"end"`
 		}
-		if err := json.Unmarshal([]byte(run("ip", append(args, extra...)...)), &result); err != nil {
+		output := run("ip", append(args, extra...)...)
+		if err := json.Unmarshal([]byte(output), &result); err != nil {
 			t.Fatal(err)
+		}
+		if result.Error != "" || result.End.SumReceived.Rate <= 0 {
+			t.Fatalf("iperf3 %v did not measure a UDP receiver rate:\n%s", extra, output)
 		}
 		return result.End.SumReceived.Rate
 	}
-	upload, download := measure(), measure("-R")
+	upload := measure()
+	// Let the upload bucket refill before iperf3 sends the UDP setup packet
+	// for the reverse test.
+	time.Sleep(2 * time.Second)
+	download := measure("-R")
 	if upload < 650_000 || upload > 1_100_000 || download < 650_000 || download > 1_100_000 {
 		t.Fatalf("1 Mbps per direction: upload %.0f bps, download %.0f bps", upload, download)
 	}
