@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,9 +17,6 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/proximavpn/proxima-vpn/api-server/internal/database"
 	"github.com/proximavpn/proxima-vpn/api-server/internal/handlers"
 	"github.com/proximavpn/proxima-vpn/api-server/internal/services"
 	"github.com/proximavpn/proxima-vpn/pkg/crypto"
@@ -60,39 +56,7 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { t.Logf("LIVE_EVIDENCE=%s", dir) })
-	admin, err := pgx.Connect(ctx, os.Getenv("TEST_DATABASE_URL"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	dbName := "history_i_live_" + strings.ReplaceAll(crypto.NewUUID(), "-", "")
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{dbName}.Sanitize()); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := pgxpool.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.Database = dbName
-	databaseURL, err := url.Parse(os.Getenv("TEST_DATABASE_URL"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	databaseURL.Path = "/" + dbName
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-		if _, err := admin.Exec(context.Background(), "DROP DATABASE "+pgx.Identifier{dbName}.Sanitize()); err != nil {
-			t.Error(err)
-		}
-		_ = admin.Close(context.Background())
-		t.Logf("CLEANUP database=%s dropped", dbName)
-	})
-	if err := database.Migrate(ctx, pool); err != nil {
-		t.Fatal(err)
-	}
+	pool, databaseURL := historyLiveDatabase(t, ctx, "history_i_live_")
 	suffix := strings.ReplaceAll(crypto.NewUUID(), "-", "")[:8]
 	ns, host, peer := "phi"+suffix, "phh"+suffix, "php"+suffix
 	historyLiveCommand(t, "ip", "netns", "add", ns)
@@ -167,7 +131,7 @@ func testSingboxHysteriaRealAgent(t *testing.T, scenario string) {
 	const secret = "history-i-local-proof-secret"
 	apiConfig := filepath.Join(dir, "api.json")
 	historyLiveWrite(t, apiConfig, map[string]any{"server": map[string]any{"host": "0.0.0.0", "port": apiPort}, "storage": map[string]any{"local_path": dir + "/uploads"}})
-	api := historyLiveStart(t, dir, "api", []string{"CONFIG_PATH=" + apiConfig, "DATABASE_URL=" + databaseURL.String(), "REDIS_URL=" + fmt.Sprintf("redis://127.0.0.1:%d/0", redisPort), "JWT_SECRET=" + secret, "SWAGGER_ENABLED=false"}, filepath.Join(binaries, "api-server"))
+	api := historyLiveStart(t, dir, "api", []string{"CONFIG_PATH=" + apiConfig, "DATABASE_URL=" + databaseURL, "REDIS_URL=" + fmt.Sprintf("redis://127.0.0.1:%d/0", redisPort), "JWT_SECRET=" + secret, "SWAGGER_ENABLED=false"}, filepath.Join(binaries, "api-server"))
 	api.wait(t, ctx, 0, "http://")
 	base := fmt.Sprintf("http://127.0.0.1:%d", apiPort)
 	claims := handlers.AdminClaims{AdminID: adminID, Email: "live@example.test", RegisteredClaims: jwt.RegisteredClaims{ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour))}}
