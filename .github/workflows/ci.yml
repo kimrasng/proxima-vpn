@@ -1,18 +1,29 @@
 name: CI
 on:
+  workflow_dispatch: {}
   pull_request:
     branches: [main]
   push:
     branches: [main]
 
-# The tag-push release run and a merge push both build everything; cancel the
-# older run instead of paying for both.
+# A newer commit supersedes checks already running for the same PR or branch.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  scope:
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-scope.yml
+    with:
+      workflow-file: ci.yml
+
   backend:
+    needs: scope
+    if: needs.scope.outputs.reused_run == ''
     runs-on: ubuntu-latest
 
     # Postgres and Redis are provided so the DB- and Redis-backed tests actually
@@ -98,6 +109,8 @@ jobs:
   # The action is pinned to @v9, the release that moved off the deprecated
   # node20 runtime; it requires golangci-lint >= v2.1.0, which v2.13.1 meets.
   lint-go:
+    needs: scope
+    if: needs.scope.outputs.reused_run == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -125,6 +138,8 @@ jobs:
           working-directory: pkg
 
   frontend:
+    needs: scope
+    if: needs.scope.outputs.reused_run == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -171,6 +186,8 @@ jobs:
   # go.work, so the backend job's builds never touch them. They gate live
   # server updates, so their tests gate CI the same way.
   tools:
+    needs: scope
+    if: needs.scope.outputs.reused_run == '' && needs.scope.outputs.run_tools == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -187,6 +204,8 @@ jobs:
   # against a real Alpine container, since busybox and OpenRC are what a stub
   # cannot reproduce (an earlier version failed there with "already starting").
   installer:
+    needs: scope
+    if: needs.scope.outputs.reused_run == '' && needs.scope.outputs.run_installer == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

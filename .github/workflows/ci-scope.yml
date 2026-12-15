@@ -1,0 +1,45 @@
+name: Select CI jobs
+
+on:
+  workflow_call:
+    inputs:
+      workflow-file:
+        required: true
+        type: string
+    outputs:
+      reused_run:
+        value: ${{ jobs.scope.outputs.reused_run }}
+      run_tools:
+        value: ${{ jobs.scope.outputs.run_tools }}
+      run_installer:
+        value: ${{ jobs.scope.outputs.run_installer }}
+
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      reused_run: ${{ steps.scope.outputs.reused_run }}
+      run_tools: ${{ steps.scope.outputs.run_tools }}
+      run_installer: ${{ steps.scope.outputs.run_installer }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify CI selection rules
+        run: python3 -m unittest discover -s .github/scripts -p test_ci_scope.py
+      - name: Select tests or verify a previous PR run
+        id: scope
+        env:
+          CI_WORKFLOW_FILE: ${{ inputs.workflow-file }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ci_scope.py
+      - name: Record the input to the PR checks
+        if: steps.scope.outputs.tested_input != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.scope.outputs.tested_input }}
+          path: ${{ runner.temp }}/ci-tested-input.txt
+          retention-days: 14
