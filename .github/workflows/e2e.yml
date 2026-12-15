@@ -18,6 +18,8 @@ on:
       - 'tests/relay-e2e/**'
       - 'tests/direct-e2e/**'
       - '.github/workflows/e2e.yml'
+      - '.github/workflows/ci-scope.yml'
+      - '.github/scripts/**'
   push:
     branches: [main]
     paths:
@@ -30,9 +32,26 @@ on:
       - 'tests/relay-e2e/**'
       - 'tests/direct-e2e/**'
       - '.github/workflows/e2e.yml'
+      - '.github/workflows/ci-scope.yml'
+      - '.github/scripts/**'
+
+concurrency:
+  group: e2e-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  scope:
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-scope.yml
+    with:
+      workflow-file: e2e.yml
+
   relay-e2e:
+    needs: scope
+    if: needs.scope.outputs.reused_run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -44,6 +63,8 @@ jobs:
   # stage. ubuntu-latest runs a kernel with CONFIG_INET_DIAG_DESTROY, which the
   # stage needs; the runner script skips the stage loudly where it is missing.
   direct-e2e:
+    needs: scope
+    if: needs.scope.outputs.reused_run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -62,6 +83,8 @@ jobs:
           grep -q '^PASS: account cap enforcement E2E completed' /tmp/direct-e2e.log
 
   e2e:
+    needs: scope
+    if: needs.scope.outputs.reused_run == ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -168,6 +191,8 @@ jobs:
           retention-days: 7
 
   auxiliary-e2e:
+    needs: scope
+    if: needs.scope.outputs.reused_run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
